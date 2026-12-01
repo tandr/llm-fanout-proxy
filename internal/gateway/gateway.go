@@ -32,6 +32,7 @@ type Gateway struct {
 	client          *http.Client
 	daybreakCatalog daybreakCatalogCache
 	history         *bridge.History
+	rewarm          rewarmManager
 	wsMu            sync.Mutex
 	sockets         map[*websocket.Conn]struct{}
 	closed          bool
@@ -134,7 +135,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/stats" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(g.history.Stats())
+		stats := g.history.Stats()
+		g.rewarm.addStats(stats)
+		_ = json.NewEncoder(w).Encode(stats)
 		return
 	}
 	supplied := token(r.Header.Get("X-Litellm-Api-Key"))
@@ -202,6 +205,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))
+			if up.config.Protocol == "responses" {
+				g.serveResponses(w, r, up, payload, len(body))
+				return
+			}
 			r.Header = providerHeaders(r.Header, up.key)
 			up.handler.ServeHTTP(w, r)
 			return
@@ -230,6 +237,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))
 		}
+		g.serveResponses(w, r, nil, payload, len(body))
+		return
 	}
 	g.native.ServeHTTP(w, r)
 }

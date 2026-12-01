@@ -24,6 +24,48 @@ separate from the provider keys.
 Set the provider's `protocol` to `responses` for passthrough or
 `chat_completions` for translation.
 
+## Prompt cache rewarming
+
+Rewarming is off unless you set a positive `max_pings` and `interval`.
+A provider's defaults go under `native.cache_rewarm` or the corresponding
+`providers` entry. The first matching `model_overrides` entry can replace
+either setting. Match the upstream model ID without the fanout prefix.
+Set `max_pings: 0` to disable rewarming for a model.
+
+```yaml
+providers:
+  - prefix: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    protocol: responses
+    cache_rewarm:
+      interval: 20m
+    model_overrides:
+      - pattern: your-verified-model
+        cache_rewarm:
+          max_pings: 2
+```
+
+For an external Responses provider, enable rewarming on models that support
+`prompt_cache_options.prewarm`. Chat Completions providers cannot enable it.
+A ping uses the same model, prompt cache key and upstream credentials as the
+real request. The proxy sends it separately from the conversation and requests
+no generation and no stored response.
+
+Native ChatGPT uses a separate WebSocket with `generate: false` and preserves
+the request's cache options. The backend can accept this request without output.
+Its effect on native prompt-cache lifetime is unverified. The interval and ping
+count control scheduling only. OpenAI documents cache lifetimes for supported
+public API models. [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+After a completed request, the timer starts for the conversation and credential.
+A new real request cancels the previous timer. A failed ping ends the schedule.
+Rewarming uses in-memory prompts up to 8 MiB and needs a Codex thread or session
+ID. An incremental WebSocket request needs a matching parent observed on the
+same connection. HTTP continuations, named WebSocket streams, and explicit-only
+cache policies are skipped. `/stats` reports attempts, accepted no-output
+responses, failures and cancellations.
+
 ## Connect Codex
 
 Add this to your Codex `config.toml`:
