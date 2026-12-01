@@ -21,6 +21,7 @@ type Config struct {
 	Native       NativeConfig `yaml:"native"`
 	Providers    []Provider   `yaml:"providers"`
 	ExternalOnly bool         `yaml:"-"`
+	NativeOnly   bool         `yaml:"-"`
 }
 type NativeConfig struct {
 	BaseURL        string            `yaml:"base_url"`
@@ -86,8 +87,17 @@ func (c CacheRewarmConfig) validate(responses bool) error {
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+const nativeBaseURL = "https://chatgpt.com/backend-api/codex"
+
 func Load(path string) (Config, error) {
-	var cfg Config
+	return load(path, Config{})
+}
+
+func LoadNative(path string) (Config, error) {
+	return load(path, Config{NativeOnly: true})
+}
+
+func load(path string, cfg Config) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return cfg, err
@@ -119,11 +129,17 @@ func (c *Config) Validate() error {
 	if err != nil || (host != "localhost" && (net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback())) {
 		return fmt.Errorf("listen must be a loopback host:port")
 	}
-	if !envName.MatchString(c.APIKeyEnv) {
-		return fmt.Errorf("api_key_env must be an environment variable name")
-	}
 	if c.Native.BaseURL == "" {
-		c.Native.BaseURL = "https://chatgpt.com/backend-api/codex"
+		c.Native.BaseURL = nativeBaseURL
+	}
+	if c.NativeOnly {
+		if c.ExternalOnly || strings.TrimSuffix(c.Native.BaseURL, "/") != nativeBaseURL {
+			return fmt.Errorf("native-only requires the default ChatGPT base URL and cannot serve external providers")
+		}
+		c.APIKeyEnv = ""
+		c.Providers = nil
+	} else if !envName.MatchString(c.APIKeyEnv) {
+		return fmt.Errorf("api_key_env must be an environment variable name")
 	}
 	if _, err := parseBase(c.Native.BaseURL); err != nil {
 		return fmt.Errorf("native base_url: %w", err)

@@ -96,6 +96,19 @@ in the YAML. The launcher generates that key and reads provider exports from
 Run `codexx --fanout`. After replacing the binary or changing transport settings,
 run `codexx --fanout app-server daemon restart` and start a new session.
 
+### Native OpenAI only
+
+`llm-fanout-proxy -native-only -config openai-fanout.yaml` accepts native
+Codex requests on loopback and connects to `https://chatgpt.com/backend-api/codex`.
+Each request supplies its own ChatGPT authorization and account ID. The
+gateway uses no configured provider credentials and serves only native models.
+Use a separate direct connection for API-key or managed ChatGPT accounts.
+
+`codexx` uses this mode for eligible OpenAI sessions when
+`~/.config/openai-fanout.yaml` exists. It sets the built-in provider's
+`openai_base_url` to the local proxy and disables HTTP request compression.
+The OpenAI app-server still uses `openai.sock`.
+
 ## Model routing
 
 Unprefixed native model IDs and IDs starting with `chatgpt/` go to ChatGPT.

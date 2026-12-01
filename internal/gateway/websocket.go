@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -82,6 +83,34 @@ func wsRead(ctx context.Context, conn *websocket.Conn) ([]byte, error) {
 }
 
 func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
+	var up *websocket.Conn
+	if g.config.NativeOnly {
+		var response *http.Response
+		var err error
+		up, response, err = g.dialWebSocket(r, wsRoute{native: true})
+		if err != nil {
+			if response != nil && response.StatusCode >= 400 && response.StatusCode <= 599 {
+				copyHeaders(w.Header(), response.Header)
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Encoding")
+				w.WriteHeader(response.StatusCode)
+				if response.Body != nil {
+					defer response.Body.Close()
+					_, _ = io.Copy(w, response.Body)
+				}
+				return
+			}
+			writeError(w, http.StatusBadGateway, "upstream WebSocket connection failed")
+			return
+		}
+		defer up.CloseNow()
+		copyHeaders(w.Header(), response.Header)
+		for name := range w.Header() {
+			if strings.HasPrefix(strings.ToLower(name), "sec-websocket-") {
+				w.Header().Del(name)
+			}
+		}
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
@@ -109,7 +138,7 @@ func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		route.up.websocket(r.Context(), conn, first)
 		return
 	}
-	g.relayWebSocket(r, conn, route, first, payload)
+	g.relayWebSocket(r, conn, up, route, first, payload)
 }
 
 func upstreamWebSocketHeaders(in http.Header, up *upstream) http.Header {
@@ -152,32 +181,42 @@ func websocketScheme(scheme string) string {
 	return "ws"
 }
 
-func (g *Gateway) relayWebSocket(r *http.Request, downstream *websocket.Conn, route wsRoute, first []byte, payload map[string]json.RawMessage) {
+func (g *Gateway) dialWebSocket(r *http.Request, route wsRoute) (*websocket.Conn, *http.Response, error) {
 	base, _ := parseBase(g.config.Native.BaseURL)
 	if route.up != nil {
 		base = route.up.base
 	}
 	headers := upstreamWebSocketHeaders(r.Header, route.up)
+	if g.config.NativeOnly {
+		headers.Set("Accept-Encoding", "identity")
+	}
 	target := responsesURL(base, r.URL.RawQuery)
 	target.Scheme = websocketScheme(target.Scheme)
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	return websocket.Dial(ctx, target.String(), &websocket.DialOptions{HTTPClient: g.client, HTTPHeader: headers, CompressionMode: websocket.CompressionDisabled})
+}
+
+func (g *Gateway) relayWebSocket(r *http.Request, downstream, up *websocket.Conn, route wsRoute, first []byte, payload map[string]json.RawMessage) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	dialCtx, stop := context.WithTimeout(ctx, 2*time.Minute)
-	up, response, err := websocket.Dial(dialCtx, target.String(), &websocket.DialOptions{HTTPClient: g.client, HTTPHeader: headers, CompressionMode: websocket.CompressionDisabled})
-	stop()
-	if err != nil {
-		status := http.StatusBadGateway
-		if response != nil {
-			status = response.StatusCode
-			if status < 400 || status > 599 {
-				status = http.StatusBadGateway
+	if up == nil {
+		var response *http.Response
+		var err error
+		up, response, err = g.dialWebSocket(r, route)
+		if err != nil {
+			status := http.StatusBadGateway
+			if response != nil {
+				if response.StatusCode >= 400 && response.StatusCode <= 599 {
+					status = response.StatusCode
+				}
+				if response.Body != nil {
+					_ = response.Body.Close()
+				}
 			}
-			if response.Body != nil {
-				_ = response.Body.Close()
-			}
+			wsError(ctx, downstream, status, "upstream_error", "upstream WebSocket connection failed")
+			return
 		}
-		wsError(ctx, downstream, status, "upstream_error", "upstream WebSocket connection failed")
-		return
 	}
 	defer up.CloseNow()
 	up.SetReadLimit(requestLimit)

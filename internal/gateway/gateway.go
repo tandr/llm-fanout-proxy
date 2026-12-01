@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -49,9 +50,12 @@ func New(cfg Config) (*Gateway, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	key := os.Getenv(cfg.APIKeyEnv)
-	if strings.TrimSpace(key) == "" {
-		return nil, fmt.Errorf("environment variable %s is empty", cfg.APIKeyEnv)
+	var key string
+	if !cfg.NativeOnly {
+		key = os.Getenv(cfg.APIKeyEnv)
+		if strings.TrimSpace(key) == "" {
+			return nil, fmt.Errorf("environment variable %s is empty", cfg.APIKeyEnv)
+		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
@@ -140,10 +144,29 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(stats)
 		return
 	}
-	supplied := token(r.Header.Get("X-Litellm-Api-Key"))
-	if supplied == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(g.key)) != 1 {
-		writeError(w, 401, "invalid gateway credential")
-		return
+	if g.config.NativeOnly {
+		authorization := strings.Fields(r.Header.Get("Authorization"))
+		if len(r.Header.Values("Authorization")) != 1 || len(authorization) != 2 ||
+			(!strings.EqualFold(authorization[0], "Bearer") && !strings.EqualFold(authorization[0], "AgentAssertion")) ||
+			strings.TrimSpace(r.Header.Get("ChatGPT-Account-Id")) == "" {
+			writeError(w, 401, "ChatGPT authorization and account ID are required")
+			return
+		}
+		if r.Header.Get("X-OpenAI-Fedramp") != "" || r.Header.Get("X-OpenAI-Internal-Codex-Residency") != "" ||
+			r.Header.Get("X-OpenAI-Account-Routing-Override") != "" {
+			writeError(w, 403, "managed ChatGPT routing requires a direct connection")
+			return
+		}
+		if r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
+			writeError(w, 404, "unknown endpoint")
+			return
+		}
+	} else {
+		supplied := token(r.Header.Get("X-Litellm-Api-Key"))
+		if supplied == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(g.key)) != 1 {
+			writeError(w, 401, "invalid gateway credential")
+			return
+		}
 	}
 	if r.URL.Path != codexPath && !strings.HasPrefix(r.URL.Path, codexPath+"/") {
 		writeError(w, 404, "unknown endpoint")
