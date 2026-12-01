@@ -25,15 +25,16 @@ const requestLimit = 64 << 20
 const catalogLimit = 16 << 20
 
 type Gateway struct {
-	config    Config
-	key       string
-	native    *httputil.ReverseProxy
-	providers map[string]*upstream
-	client    *http.Client
-	history   *bridge.History
-	wsMu      sync.Mutex
-	sockets   map[*websocket.Conn]struct{}
-	closed    bool
+	config          Config
+	key             string
+	native          *httputil.ReverseProxy
+	providers       map[string]*upstream
+	client          *http.Client
+	daybreakCatalog daybreakCatalogCache
+	history         *bridge.History
+	wsMu            sync.Mutex
+	sockets         map[*websocket.Conn]struct{}
+	closed          bool
 }
 type upstream struct {
 	config    Provider
@@ -192,6 +193,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if up.config.Protocol == "responses" {
+				if _, err := g.applyModelDaybreak(payload, modelID, up, r.Header); err != nil {
+					writeError(w, 400, err.Error())
+					return
+				}
 				payload["model"], _ = json.Marshal(modelID)
 				body, _ = json.Marshal(payload)
 			}
@@ -205,12 +210,22 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "use the native Codex route for OpenAI models")
 			return
 		}
+		if !hasPrefix {
+			modelID = model
+		}
+		if modelID == "" {
+			writeError(w, 400, "native model is required")
+			return
+		}
+		changed, err := g.applyModelDaybreak(payload, modelID, nil, r.Header)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
 		if hasPrefix {
-			if modelID == "" {
-				writeError(w, 400, "native model is required")
-				return
-			}
 			payload["model"], _ = json.Marshal(modelID)
+		}
+		if changed || hasPrefix {
 			body, _ = json.Marshal(payload)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))

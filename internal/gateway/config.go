@@ -22,7 +22,8 @@ type Config struct {
 	ExternalOnly bool         `yaml:"-"`
 }
 type NativeConfig struct {
-	BaseURL string `yaml:"base_url"`
+	BaseURL        string          `yaml:"base_url"`
+	ModelOverrides []ModelOverride `yaml:"model_overrides,omitempty"`
 }
 type Provider struct {
 	Prefix         string          `yaml:"prefix"`
@@ -35,6 +36,7 @@ type ModelOverride struct {
 	Pattern         string   `yaml:"pattern"`
 	ContextWindow   int      `yaml:"context_window,omitempty"`
 	ReasoningLevels []string `yaml:"reasoning_levels,omitempty"`
+	Daybreak        *bool    `yaml:"daybreak,omitempty"`
 }
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -81,6 +83,9 @@ func (c *Config) Validate() error {
 	if _, err := parseBase(c.Native.BaseURL); err != nil {
 		return fmt.Errorf("native base_url: %w", err)
 	}
+	if err := validateModelOverrides("chatgpt", c.Native.ModelOverrides, true); err != nil {
+		return err
+	}
 	seen := map[string]bool{"chatgpt": true}
 	for _, p := range c.Providers {
 		if p.Prefix == "" || strings.ContainsAny(p.Prefix, "/ \\?#") || seen[p.Prefix] {
@@ -98,21 +103,42 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("provider %s has unsupported protocol %q", p.Prefix, p.Protocol)
 		}
-		for _, m := range p.ModelOverrides {
-			if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
-				return fmt.Errorf("provider %s has invalid model override", p.Prefix)
-			}
-			for _, level := range m.ReasoningLevels {
-				switch level {
-				case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-				default:
-					return fmt.Errorf("provider %s has invalid reasoning level %q", p.Prefix, level)
-				}
+		if err := validateModelOverrides(p.Prefix, p.ModelOverrides, p.Protocol == "responses"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateModelOverrides(prefix string, overrides []ModelOverride, responses bool) error {
+	for _, m := range overrides {
+		if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
+			return fmt.Errorf("provider %s has invalid model override", prefix)
+		}
+		if m.Daybreak != nil && *m.Daybreak && !responses {
+			return fmt.Errorf("provider %s daybreak requires a Responses upstream", prefix)
+		}
+		for _, level := range m.ReasoningLevels {
+			switch level {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return fmt.Errorf("provider %s has invalid reasoning level %q", prefix, level)
 			}
 		}
 	}
 	return nil
 }
+
+func modelOverride(overrides []ModelOverride, rawID string) *ModelOverride {
+	// First matching override wins, allowing specific models before family patterns.
+	for i := range overrides {
+		if match, _ := path.Match(overrides[i].Pattern, rawID); match {
+			return &overrides[i]
+		}
+	}
+	return nil
+}
+
 func parseBase(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

@@ -10,6 +10,12 @@ import (
 func TestLoadYAML(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "config.yaml")
 	text := `api_key_env: GATEWAY_KEY
+native:
+  model_overrides:
+    - pattern: preferred-model
+      daybreak: true
+    - pattern: "*"
+      daybreak: false
 providers:
   - prefix: vendor
     base_url: https://example.test/v1
@@ -30,6 +36,12 @@ providers:
 	if cfg.Listen != "127.0.0.1:8765" || cfg.Native.BaseURL != "https://chatgpt.com/backend-api/codex" || cfg.Providers[0].ModelOverrides[0].ContextWindow != 1048576 {
 		t.Fatalf("decoded %+v", cfg)
 	}
+	for index, want := range []bool{true, false} {
+		configured := cfg.Native.ModelOverrides[index].Daybreak
+		if configured == nil || *configured != want {
+			t.Fatalf("rule %d lost Daybreak setting", index)
+		}
+	}
 	for _, text := range []string{
 		"api_key_env: KEY\nunknown: 1\n",
 		"api_key_env: FIRST\napi_key_env: SECOND\n",
@@ -37,6 +49,7 @@ providers:
 		"api_key_env: KEY\n---\n",
 		"api_key_env: BAD-ENV-NAME\n",
 		"api_key_env: KEY\nproviders:\n  - prefix: vendor\n    base_url: https://example.test\n    api_key_env: BAD-NAME\n    protocol: responses\n",
+		strings.Replace(text, "context_window: 1048576", "daybreak: true", 1),
 		"api_key_env: KEY\n" + strings.Repeat(" ", 1<<20) + "invalid: trailing\n",
 	} {
 		if err := os.WriteFile(file, []byte(text), 0600); err != nil {

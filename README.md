@@ -62,9 +62,27 @@ with the prefix stripped. Each request goes to one upstream. HTTP can switch
 upstreams between requests. A WebSocket stays with the upstream selected on
 its first request.
 
-The proxy merges the native and external model catalogs on demand. Use
-`model_overrides` to set context windows or reasoning levels for upstream model
-IDs. The first matching pattern wins.
+The proxy merges the native and external model catalogs on demand. For external
+models, `model_overrides` can set context windows or reasoning levels. Patterns
+match upstream model IDs, and the first match wins.
+
+For native or Responses providers, a rule with `daybreak: true` selects Daybreak
+when the client omits an access program. The proxy prefers the upstream model's
+advertised Daybreak program and requests Blue when discovery has no program
+metadata. The upstream still enforces entitlement. A rule with `daybreak: false`
+leaves omitted programs alone and rejects explicit Daybreak requests. Explicit
+Standard requests pass through either rule. The proxy omits access-program
+metadata on controlled models so the Codex TUI and helpers defer their default
+selection to the proxy.
+
+```yaml
+native:
+  model_overrides:
+    - pattern: your-daybreak-model-id
+      daybreak: true
+    - pattern: "*"
+      daybreak: false
+```
 
 ## Chat Completions limits
 

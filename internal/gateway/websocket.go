@@ -16,7 +16,7 @@ type wsRoute struct {
 	native bool
 }
 
-func (g *Gateway) websocketRoute(data []byte) (wsRoute, []byte, error) {
+func (g *Gateway) websocketRoute(data []byte, headers http.Header) (wsRoute, []byte, error) {
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(data, &payload) != nil || payload == nil {
 		return wsRoute{}, nil, errors.New("invalid WebSocket JSON object")
@@ -39,11 +39,21 @@ func (g *Gateway) websocketRoute(data []byte) (wsRoute, []byte, error) {
 	} else if g.config.ExternalOnly {
 		return wsRoute{}, nil, errors.New("use the native Codex route for OpenAI models")
 	}
-	if hasPrefix && modelID == "" {
+	if !hasPrefix {
+		modelID = model
+	}
+	if modelID == "" {
 		return wsRoute{}, nil, errors.New("native model is required")
 	}
-	if hasPrefix && (route.native || route.up.config.Protocol == "responses") {
+	changed, err := g.applyModelDaybreak(payload, modelID, route.up, headers)
+	if err != nil {
+		return wsRoute{}, nil, err
+	}
+	stripPrefix := hasPrefix && (route.native || route.up.config.Protocol == "responses")
+	if stripPrefix {
 		payload["model"], _ = json.Marshal(modelID)
+	}
+	if changed || stripPrefix {
 		data, _ = json.Marshal(payload)
 	}
 	return route, data, nil
@@ -89,7 +99,7 @@ func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	route, first, err := g.websocketRoute(first)
+	route, first, err := g.websocketRoute(first, r.Header)
 	if err != nil {
 		wsError(r.Context(), conn, 400, "invalid_request", err.Error())
 		return
@@ -193,8 +203,12 @@ func (g *Gateway) relayWebSocket(r *http.Request, downstream *websocket.Conn, ro
 			continue
 		}
 		if event.Type == "response.create" {
-			selected, rewritten, err := g.websocketRoute(data)
-			if err != nil || selected != route {
+			selected, rewritten, err := g.websocketRoute(data, r.Header)
+			if err != nil {
+				wsError(ctx, downstream, 400, "invalid_request", err.Error())
+				continue
+			}
+			if selected != route {
 				wsError(ctx, downstream, 400, "invalid_request", "WebSocket connection cannot change upstream; open another connection")
 				continue
 			}
