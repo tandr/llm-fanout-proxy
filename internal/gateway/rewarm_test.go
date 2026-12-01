@@ -234,6 +234,7 @@ func TestCacheRewarmNativeWebSocket(t *testing.T) {
 		t.Errorf("prewarm lost incremental history: %v", second)
 	}
 
+	assertWebSocketIngress(t, g, 3, 1)
 	bad := newCreate("unresolved delta", "unknown")
 	sendWS(t, c, bad)
 	terminalWS(t, c)
@@ -289,5 +290,187 @@ func TestCacheRewarmResetIsolatedByAuth(t *testing.T) {
 	case <-others:
 		t.Fatal("reported failure did not stop rewarming")
 	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+type testRewarmTimer struct {
+	delay   time.Duration
+	run     func()
+	stopped atomic.Bool
+}
+
+func (t *testRewarmTimer) Stop() bool { return !t.stopped.Swap(true) }
+
+func recordRewarmTimers(m *rewarmManager) <-chan *testRewarmTimer {
+	timers := make(chan *testRewarmTimer, 8)
+	m.afterFunc = func(delay time.Duration, run func()) rewarmTimer {
+		timer := &testRewarmTimer{delay: delay, run: run}
+		timers <- timer
+		return timer
+	}
+	return timers
+}
+
+func nextRewarmTimer(t *testing.T, timers <-chan *testRewarmTimer) *testRewarmTimer {
+	t.Helper()
+	select {
+	case timer := <-timers:
+		return timer
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing rewarm timer")
+		return nil
+	}
+}
+
+func TestCacheRewarmClientActivityPostponesHTTPAndWebSocket(t *testing.T) {
+	const interval = 26 * time.Millisecond
+	for _, activity := range []string{"http", "websocket"} {
+		t.Run(activity, func(t *testing.T) {
+			pings := make(chan wsObject, 4)
+			g, _, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+					return
+				}
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.CloseNow()
+				data, err := wsRead(r.Context(), conn)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				var body wsObject
+				if json.Unmarshal(data, &body) != nil {
+					t.Error("invalid upstream test frame")
+					return
+				}
+				if body["input"] != "client prewarm" {
+					pings <- body
+				}
+				_ = wsWrite(r.Context(), conn, []byte(`{"type":"response.completed","response":{"id":"completed","output":[]}}`))
+			}, nil, "")
+			g.config.Native.CacheRewarm = rewarmConfig(interval, 2)
+			timers := recordRewarmTimers(&g.rewarm)
+			path := codexPath + "/responses"
+			if w := request(t, g, http.MethodPost, path,
+				`{"model":"gpt-test","input":"real prompt","client_metadata":{"thread_id":"thread"}}`); w.Code != 200 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			old := nextRewarmTimer(t, timers)
+			incoming := func() {
+				t.Helper()
+				if activity == "http" {
+					w := request(t, g, http.MethodPost, path,
+						`{"model":"gpt-test","input":"client prewarm","prompt_cache_options":{"prewarm":true},"client_metadata":{"thread_id":"thread"}}`)
+					if w.Code != 200 {
+						t.Fatal(w.Code, w.Body.String())
+					}
+				} else {
+					conn := openWS(t, g)
+					sendWS(t, conn, wsObject{"type": "response.create", "model": "gpt-test", "input": "client prewarm",
+						"generate": false, "client_metadata": wsObject{"thread_id": "thread"}})
+					if reply := terminalWS(t, conn); reply["type"] != "response.completed" {
+						t.Fatal(reply)
+					}
+					_ = conn.CloseNow()
+				}
+			}
+			// Deliver client activity just before the original deadline, then simulate an
+			// already-dispatched callback from that deadline.
+			incoming()
+			postponed := nextRewarmTimer(t, timers)
+			if !old.stopped.Load() || postponed.delay != interval {
+				t.Fatal("client prewarm did not restart the full idle interval")
+			}
+			old.run()
+			select {
+			case ping := <-pings:
+				t.Fatalf("previous idle deadline triggered a duplicate ping: %v", ping)
+			default:
+			}
+
+			postponed.run()
+			if ping := nextRewarm(t, pings); ping["input"] != "real prompt" {
+				t.Fatal("client prewarm replaced the real prompt", ping)
+			}
+			old = nextRewarmTimer(t, timers)
+			incoming()
+			postponed = nextRewarmTimer(t, timers)
+			old.run()
+			postponed.run()
+			if ping := nextRewarm(t, pings); ping["input"] != "real prompt" {
+				t.Fatal("client prewarm replaced the real prompt", ping)
+			}
+			g.rewarm.mu.Lock()
+			jobs := len(g.rewarm.jobs)
+			attempts := g.rewarm.attempts
+			g.rewarm.mu.Unlock()
+			if jobs != 0 || attempts != 2 {
+				t.Fatalf("prewarm changed ping budget: jobs=%d attempts=%d", jobs, attempts)
+			}
+		})
+	}
+}
+
+func TestCacheRewarmClientActivityCancelsInFlightPing(t *testing.T) {
+	m := new(rewarmManager)
+	t.Cleanup(m.close)
+	timers := recordRewarmTimers(m)
+	key := [32]byte{1}
+	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stop()
+	started, finished := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	m.begin(key, rewarmConfig(time.Millisecond, 2)).finish(func(ctx context.Context) bool {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-ctx.Done()
+			return false
+		}
+		return true
+	})
+	first := nextRewarmTimer(t, timers)
+	go func() {
+		first.run()
+		close(finished)
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("ping did not start")
+	}
+	m.touch(key)
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("client activity did not cancel the stale ping")
+	}
+	nextRewarmTimer(t, timers).run()
+	stats := map[string]int{}
+	m.addStats(stats)
+	if stats["cache_rewarm_attempts"] != 2 || stats["cache_rewarm_cancelled"] != 1 || stats["cache_rewarm_accepted"] != 1 || len(timers) != 0 {
+		t.Fatalf("cancelled ping changed its budget: %v", stats)
+	}
+}
+
+func TestCacheRewarmSkipsDisabledModelHistory(t *testing.T) {
+	g, _, _ := setup(t, func(http.ResponseWriter, *http.Request) {}, nil, "")
+	g.config.Native.ModelOverrides = []ModelOverride{{Pattern: "enabled-model", CacheRewarm: rewarmConfig(time.Hour, 1)}}
+	req := httptest.NewRequest(http.MethodGet, codexPath+"/responses", nil)
+	req.Header.Set("Authorization", "Bearer test")
+	req.Header.Set("Thread-Id", "thread")
+	s := rewarmSocket{gateway: g, request: req}
+	s.create(map[string]json.RawMessage{"input": json.RawMessage(`["prompt"]`), "model": json.RawMessage(`"disabled-model"`)}, 100)
+	if s.pending == nil || s.pending.payload != nil || len(s.pending.input) > 0 || s.reserved {
+		t.Fatal("retained a disabled model's prompt")
+	}
+	s.event([]byte(`{"type":"response.completed","response":{"id":"disabled","output":[]}}`))
+	if s.pending != nil || len(s.history) > 0 || s.id != "" {
+		t.Fatal("retained a disabled model's conversation")
 	}
 }

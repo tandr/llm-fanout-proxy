@@ -14,7 +14,7 @@ func (g *Gateway) serveResponses(w http.ResponseWriter, r *http.Request, up *ups
 	if up != nil {
 		handler = up.handler
 	}
-	if !g.rewarmEnabled(up) || isPrewarm(payload) {
+	if !g.rewarmEnabled(up) {
 		handler.ServeHTTP(w, r)
 		return
 	}
@@ -23,7 +23,14 @@ func (g *Gateway) serveResponses(w http.ResponseWriter, r *http.Request, up *ups
 		handler.ServeHTTP(w, r)
 		return
 	}
-	job := g.startRewarm(up, key, payload)
+	if isPrewarm(payload) {
+		g.rewarm.touch(key)
+		handler.ServeHTTP(w, r)
+		return
+	}
+	var model string
+	_ = json.Unmarshal(payload["model"], &model)
+	job := g.rewarm.begin(key, g.modelRewarm(up, model))
 	if job == nil {
 		handler.ServeHTTP(w, r)
 		return

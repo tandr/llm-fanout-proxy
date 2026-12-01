@@ -36,9 +36,6 @@ func (s *rewarmSocket) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.abandon()
-	if s.reserved {
-		s.gateway.rewarm.releaseHistory()
-	}
 }
 
 // abandon clears the chain whenever ownership of the next delta is uncertain.
@@ -49,6 +46,10 @@ func (s *rewarmSocket) abandon() {
 	}
 	s.history = nil
 	s.id = ""
+	if s.reserved {
+		s.gateway.rewarm.releaseHistory()
+		s.reserved = false
+	}
 }
 
 func arrayItems(raw json.RawMessage) ([]byte, bool) {
@@ -75,17 +76,24 @@ func (s *rewarmSocket) create(payload map[string]json.RawMessage, size int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var job *rewarmJob
 	scope, identified := rewarmID(s.request, s.up, payload)
 	real := !isPrewarm(payload)
-	if hasJSONValue(payload["stream_id"]) || !s.reserved {
+	if identified && !real {
+		s.gateway.rewarm.touch(scope)
+	}
+	if hasJSONValue(payload["stream_id"]) {
 		if identified && real {
 			s.gateway.rewarm.begin(scope, CacheRewarmConfig{})
 		}
 		return
 	}
+
+	var model, parent string
+	_ = json.Unmarshal(payload["model"], &model)
+	policy := s.gateway.modelRewarm(s.up, model)
+	var job *rewarmJob
 	if identified && real {
-		job = s.gateway.startRewarm(s.up, scope, payload)
+		job = s.gateway.rewarm.begin(scope, policy)
 	}
 	if s.skip || s.pending != nil {
 		// Codex sends one request at a time on its unnamed lane.
@@ -94,13 +102,21 @@ func (s *rewarmSocket) create(payload map[string]json.RawMessage, size int) {
 		job.finish(nil)
 		return
 	}
-	var model, parent string
-	_ = json.Unmarshal(payload["model"], &model)
+	if !real && s.id != "" {
+		// Keep the latest real response as the continuation baseline.
+		s.pending = &rewarmRequest{}
+		return
+	}
+	if !identified || !policy.enabled() {
+		s.abandon()
+		s.pending = &rewarmRequest{}
+		return
+	}
 	input, array := arrayItems(payload["input"])
 	if !hasJSONValue(payload["input"]) {
 		array = true
 	}
-	if !identified || !array || size > rewarmBodyLimit || hasJSONValue(payload["conversation"]) {
+	if !array || size > rewarmBodyLimit || hasJSONValue(payload["conversation"]) {
 		s.abandon()
 		job.finish(nil)
 		return
@@ -114,6 +130,14 @@ func (s *rewarmSocket) create(payload map[string]json.RawMessage, size int) {
 		}
 		input = appendItems(s.history, input)
 		size += len(s.history) + 1
+	}
+	if !s.reserved {
+		s.reserved = s.gateway.rewarm.reserveHistory()
+		if !s.reserved {
+			s.pending = &rewarmRequest{}
+			job.finish(nil)
+			return
+		}
 	}
 	s.history = nil
 	s.id = ""
@@ -130,6 +154,19 @@ func (s *rewarmSocket) event(data []byte) {
 	defer s.mu.Unlock()
 	pending := s.pending
 	if pending == nil {
+		return
+	}
+	if pending.payload == nil {
+		var event struct {
+			Type     string          `json:"type"`
+			StreamID json.RawMessage `json:"stream_id"`
+		}
+		if json.Unmarshal(data, &event) == nil && !hasJSONValue(event.StreamID) {
+			switch event.Type {
+			case "response.completed", "response.failed", "response.incomplete", "error":
+				s.pending = nil
+			}
+		}
 		return
 	}
 	if len(data) > rewarmBodyLimit {

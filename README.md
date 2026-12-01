@@ -59,12 +59,18 @@ count control scheduling only. OpenAI documents cache lifetimes for supported
 public API models. [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
 After a completed request, the timer starts for the conversation and credential.
-A new real request cancels the previous timer. A failed ping ends the schedule.
+A new real request replaces the schedule. A matching client prewarm postpones
+the next ping by one interval, cancels an in-flight ping, and keeps the same
+prompt and remaining ping count. A failed ping ends the schedule. A completed
+request can keep its timer after the client disconnects.
 Rewarming uses in-memory prompts up to 8 MiB and needs a Codex thread or session
 ID. An incremental WebSocket request needs a matching parent observed on the
 same connection. HTTP continuations, named WebSocket streams, and explicit-only
 cache policies are skipped. `/stats` reports attempts, accepted no-output
-responses, failures and cancellations.
+responses, failures and cancellations. `ws_response_create_received` counts
+accepted client WebSocket creates, and
+`ws_response_create_generate_false_received` counts those with `generate: false`.
+The WebSocket ingress counters exclude pings sent by the proxy.
 
 ## Connect Codex
 

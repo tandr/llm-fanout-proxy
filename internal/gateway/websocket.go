@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -82,49 +84,61 @@ func wsRead(ctx context.Context, conn *websocket.Conn) ([]byte, error) {
 	return data, err
 }
 
-func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
-	var up *websocket.Conn
-	if g.config.NativeOnly {
-		var response *http.Response
-		var err error
-		up, response, err = g.dialWebSocket(r, wsRoute{native: true})
-		if err != nil {
-			if response != nil && response.StatusCode >= 400 && response.StatusCode <= 599 {
-				copyHeaders(w.Header(), response.Header)
-				w.Header().Del("Content-Length")
-				w.Header().Del("Content-Encoding")
-				w.WriteHeader(response.StatusCode)
-				if response.Body != nil {
-					defer response.Body.Close()
-					_, _ = io.Copy(w, response.Body)
-				}
-				return
-			}
-			writeError(w, http.StatusBadGateway, "upstream WebSocket connection failed")
-			return
-		}
-		defer up.CloseNow()
-		copyHeaders(w.Header(), response.Header)
-		for name := range w.Header() {
-			if strings.HasPrefix(strings.ToLower(name), "sec-websocket-") {
-				w.Header().Del(name)
+func requestsUpgrade(headers http.Header) bool {
+	if len(headers.Values("Upgrade")) > 0 || len(headers.Values("Sec-WebSocket-Key")) > 0 ||
+		len(headers.Values("Sec-WebSocket-Version")) > 0 {
+		return true
+	}
+	for _, value := range headers.Values("Connection") {
+		for token := range strings.SplitSeq(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
 			}
 		}
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled})
+	return false
+}
+
+const maxWebSocketSessions = 128
+
+func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithCancel(r.Context())
+	r = r.WithContext(ctx)
+	defer cancel()
+	g.wsMu.Lock()
+	if g.closed || len(g.sockets) >= maxWebSocketSessions {
+		g.wsMu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, "WebSocket admission unavailable")
+		return
+	}
+	g.sockets[r] = cancel
+	g.wsMu.Unlock()
+	defer func() {
+		g.wsMu.Lock()
+		delete(g.sockets, r)
+		g.wsMu.Unlock()
+	}()
+
+	var up *websocket.Conn
+	opts := &websocket.AcceptOptions{CompressionMode: websocket.CompressionDisabled}
+	if g.config.NativeOnly {
+		hijacker := webSocketHijacker(w)
+		if hijacker != nil {
+			w = &nativeUpgradeWriter{ResponseWriter: w, hijacker: hijacker, open: func(w http.ResponseWriter) bool {
+				up = g.openNativeWebSocket(w, r)
+				return up != nil
+			}}
+		}
+	}
+	conn, err := websocket.Accept(w, r, opts)
+	if up != nil {
+		defer up.CloseNow()
+	}
 	if err != nil {
 		return
 	}
+	defer conn.CloseNow()
 	conn.SetReadLimit(requestLimit)
-	g.wsMu.Lock()
-	if g.closed || len(g.sockets) >= 128 {
-		g.wsMu.Unlock()
-		_ = conn.CloseNow()
-		return
-	}
-	g.sockets[conn] = struct{}{}
-	g.wsMu.Unlock()
-	defer func() { _ = conn.CloseNow(); g.wsMu.Lock(); delete(g.sockets, conn); g.wsMu.Unlock() }()
 	first, err := wsRead(r.Context(), conn)
 	if err != nil {
 		return
@@ -135,10 +149,97 @@ func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if route.up != nil && route.up.websocket != nil {
-		route.up.websocket(r.Context(), conn, first)
+		route.up.websocket(r.Context(), conn, first, g.recordWebSocketCreate)
 		return
 	}
+	g.recordWebSocketCreate(string(payload["generate"]) == "false")
 	g.relayWebSocket(r, conn, up, route, first, payload)
+}
+
+func (g *Gateway) recordWebSocketCreate(generateFalse bool) {
+	g.wsMu.Lock()
+	defer g.wsMu.Unlock()
+	g.wsCreates++
+	if generateFalse {
+		g.wsGenerateFalse++
+	}
+}
+
+// Accept writes 101 only after validating the downstream handshake.
+type nativeUpgradeWriter struct {
+	http.ResponseWriter
+	hijacker http.Hijacker
+	open     func(http.ResponseWriter) bool
+	failed   bool
+}
+
+func (w *nativeUpgradeWriter) WriteHeader(status int) {
+	if status == http.StatusSwitchingProtocols {
+		w.failed = !w.open(w.ResponseWriter)
+	}
+	if !w.failed {
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (w *nativeUpgradeWriter) Write(body []byte) (int, error) {
+	if w.failed {
+		return len(body), nil
+	}
+	return w.ResponseWriter.Write(body)
+}
+
+func (w *nativeUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if w.failed {
+		return nil, nil, errors.New("upstream WebSocket handshake failed")
+	}
+	return w.hijacker.Hijack()
+}
+
+func webSocketHijacker(w http.ResponseWriter) http.Hijacker {
+	for {
+		switch v := w.(type) {
+		case http.Hijacker:
+			return v
+		case interface{ Unwrap() http.ResponseWriter }:
+			w = v.Unwrap()
+		default:
+			return nil
+		}
+	}
+}
+
+func (g *Gateway) openNativeWebSocket(w http.ResponseWriter, r *http.Request) *websocket.Conn {
+	up, response, err := g.dialWebSocket(r, wsRoute{native: true})
+	if response != nil {
+		for name := range response.Header {
+			if strings.HasPrefix(strings.ToLower(name), "sec-websocket-") {
+				response.Header.Del(name)
+			}
+		}
+	}
+	if err == nil {
+		copyHeaders(w.Header(), response.Header)
+		return up
+	}
+	w.Header().Del("Upgrade")
+	w.Header().Del("Connection")
+	w.Header().Del("Sec-WebSocket-Accept")
+	if response != nil && response.Body != nil {
+		defer response.Body.Close()
+	}
+	if response != nil && response.StatusCode >= 400 && response.StatusCode <= 599 {
+		copyHeaders(w.Header(), response.Header)
+		w.Header().Del("Content-Length")
+		w.Header().Del("Content-Encoding")
+		w.WriteHeader(response.StatusCode)
+		if response.Body != nil {
+			_, _ = io.Copy(w, response.Body)
+		}
+		return nil
+	}
+	writeError(w, http.StatusBadGateway, "upstream WebSocket connection failed")
+	return nil
 }
 
 func upstreamWebSocketHeaders(in http.Header, up *upstream) http.Header {
@@ -222,7 +323,7 @@ func (g *Gateway) relayWebSocket(r *http.Request, downstream, up *websocket.Conn
 	up.SetReadLimit(requestLimit)
 	var rewarm *rewarmSocket
 	if g.rewarmEnabled(route.up) {
-		rewarm = &rewarmSocket{gateway: g, request: r, up: route.up, reserved: g.rewarm.reserveHistory()}
+		rewarm = &rewarmSocket{gateway: g, request: r, up: route.up}
 		defer rewarm.close()
 	}
 	rewarm.create(payload, len(first))
@@ -274,6 +375,7 @@ func (g *Gateway) relayWebSocket(r *http.Request, downstream, up *websocket.Conn
 				wsError(ctx, downstream, 400, "invalid_request", "WebSocket connection cannot change upstream; open another connection")
 				continue
 			}
+			g.recordWebSocketCreate(string(payload["generate"]) == "false")
 			rewarm.create(payload, len(rewritten))
 			data = rewritten
 		}
@@ -283,19 +385,16 @@ func (g *Gateway) relayWebSocket(r *http.Request, downstream, up *websocket.Conn
 	}
 }
 
-// Close releases conversation history and closes hijacked WebSocket connections.
+// Close releases conversation history and cancels admitted WebSocket sessions.
 func (g *Gateway) Close() error {
 	g.wsMu.Lock()
 	g.closed = true
-	connections := make([]*websocket.Conn, 0, len(g.sockets))
-	for conn := range g.sockets {
-		connections = append(connections, conn)
-	}
-	g.wsMu.Unlock()
-	for _, conn := range connections {
-		_ = conn.CloseNow()
-	}
 	g.rewarm.close()
+	for _, cancel := range g.sockets {
+		cancel()
+	}
+	clear(g.sockets)
+	g.wsMu.Unlock()
 	g.history.Close()
 	return nil
 }

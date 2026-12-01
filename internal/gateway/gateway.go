@@ -35,7 +35,9 @@ type Gateway struct {
 	history         *bridge.History
 	rewarm          rewarmManager
 	wsMu            sync.Mutex
-	sockets         map[*websocket.Conn]struct{}
+	sockets         map[*http.Request]context.CancelFunc
+	wsCreates       int
+	wsGenerateFalse int
 	closed          bool
 }
 type upstream struct {
@@ -43,7 +45,7 @@ type upstream struct {
 	key       string
 	base      *url.URL
 	handler   http.Handler
-	websocket func(context.Context, *websocket.Conn, []byte)
+	websocket func(context.Context, *websocket.Conn, []byte, func(bool))
 }
 
 func New(cfg Config) (*Gateway, error) {
@@ -61,7 +63,7 @@ func New(cfg Config) (*Gateway, error) {
 	transport.DisableCompression = true
 	transport.ResponseHeaderTimeout = 2 * time.Minute
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	g := &Gateway{config: cfg, key: key, providers: map[string]*upstream{}, client: client, history: bridge.NewHistory(), sockets: make(map[*websocket.Conn]struct{})}
+	g := &Gateway{config: cfg, key: key, providers: map[string]*upstream{}, client: client, history: bridge.NewHistory(), sockets: make(map[*http.Request]context.CancelFunc)}
 	base, _ := parseBase(cfg.Native.BaseURL)
 	g.native = proxy(base, codexPath, "", false, transport)
 	for _, p := range cfg.Providers {
@@ -141,6 +143,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		stats := g.history.Stats()
 		g.rewarm.addStats(stats)
+		g.wsMu.Lock()
+		stats["ws_response_create_received"] = g.wsCreates
+		stats["ws_response_create_generate_false_received"] = g.wsGenerateFalse
+		g.wsMu.Unlock()
 		_ = json.NewEncoder(w).Encode(stats)
 		return
 	}
@@ -181,7 +187,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.catalog(w, r)
 		return
 	}
-	if r.URL.Path == codexPath+"/responses" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if r.URL.Path == codexPath+"/responses" &&
+		((r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) ||
+			(g.config.NativeOnly && requestsUpgrade(r.Header))) {
 		g.serveWebSocket(w, r)
 		return
 	}

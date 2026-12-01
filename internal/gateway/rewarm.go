@@ -25,6 +25,7 @@ type rewarmManager struct {
 	mu        sync.Mutex
 	jobs      map[[32]byte]*rewarmJob
 	history   int
+	afterFunc func(time.Duration, func()) rewarmTimer
 	attempts  int
 	accepted  int
 	failed    int
@@ -35,11 +36,17 @@ type rewarmManager struct {
 type rewarmJob struct {
 	owner     *rewarmManager
 	key       [32]byte
-	ctx       context.Context
-	cancel    context.CancelFunc
-	timer     *time.Timer
 	interval  time.Duration
 	remaining int
+	ping      func(context.Context) bool
+	call      *rewarmCall
+}
+
+type rewarmTimer interface{ Stop() bool }
+
+type rewarmCall struct {
+	timer  rewarmTimer
+	cancel context.CancelFunc
 }
 
 func (m *rewarmManager) begin(key [32]byte, cfg CacheRewarmConfig) *rewarmJob {
@@ -54,22 +61,50 @@ func (m *rewarmManager) begin(key [32]byte, cfg CacheRewarmConfig) *rewarmJob {
 	if m.jobs == nil {
 		m.jobs = make(map[[32]byte]*rewarmJob)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	job := &rewarmJob{owner: m, key: key, ctx: ctx, cancel: cancel, interval: *cfg.Interval, remaining: *cfg.MaxPings}
+	job := &rewarmJob{owner: m, key: key, interval: *cfg.Interval, remaining: *cfg.MaxPings}
 	m.jobs[key] = job
 	return job
 }
 
-// remove is called with the manager mutex held.
-func (j *rewarmJob) remove() {
-	if j.owner.jobs[j.key] != j {
+func (m *rewarmManager) touch(key [32]byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if job := m.jobs[key]; job != nil && job.ping != nil {
+		job.schedule()
+	}
+}
+
+// stop, remove and schedule require the manager mutex.
+func (j *rewarmJob) stop() {
+	if j.call == nil {
 		return
 	}
-	if j.timer != nil {
-		j.timer.Stop()
+	j.call.timer.Stop()
+	if j.call.cancel != nil {
+		j.call.cancel()
 	}
-	j.cancel()
+	j.call = nil
+}
+
+func (j *rewarmJob) remove() {
+	j.stop()
 	delete(j.owner.jobs, j.key)
+}
+
+func (j *rewarmJob) schedule() {
+	j.stop()
+	if j.remaining == 0 {
+		j.remove()
+		return
+	}
+	call := new(rewarmCall)
+	j.call = call
+	run := func() { j.run(call) }
+	if j.owner.afterFunc != nil {
+		call.timer = j.owner.afterFunc(j.interval, run)
+	} else {
+		call.timer = time.AfterFunc(j.interval, run)
+	}
 }
 
 func (j *rewarmJob) finish(ping func(context.Context) bool) {
@@ -81,39 +116,48 @@ func (j *rewarmJob) finish(ping func(context.Context) bool) {
 	if j.owner.jobs[j.key] != j {
 		return
 	}
-	if ping == nil || j.remaining == 0 {
+	if ping == nil {
 		j.remove()
 		return
 	}
-	j.timer = time.AfterFunc(j.interval, func() {
-		j.owner.mu.Lock()
-		if j.owner.jobs[j.key] != j {
-			j.owner.mu.Unlock()
-			return
-		}
-		j.remaining--
-		j.owner.attempts++
-		j.owner.mu.Unlock()
+	j.ping = ping
+	j.schedule()
+}
 
-		ctx, cancel := context.WithTimeout(j.ctx, rewarmTimeout)
-		ok := ctx.Err() == nil && ping(ctx)
-		cancel()
-		j.owner.mu.Lock()
-		switch {
-		case ok:
-			j.owner.accepted++
-		case j.ctx.Err() != nil:
-			j.owner.cancelled++
-		default:
-			j.owner.failed++
-		}
-		j.owner.mu.Unlock()
+func (j *rewarmJob) run(call *rewarmCall) {
+	m := j.owner
+	m.mu.Lock()
+	if j.call != call {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), rewarmTimeout)
+	call.cancel = cancel
+	j.remaining--
+	m.attempts++
+	ping := j.ping
+	m.mu.Unlock()
+
+	ok := ctx.Err() == nil && ping(ctx)
+	cancel()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := j.call == call
+	switch {
+	case ok:
+		m.accepted++
+	case !current:
+		m.cancelled++
+	default:
+		m.failed++
+	}
+	if current {
 		if ok {
-			j.finish(ping)
+			j.schedule()
 		} else {
-			j.finish(nil)
+			j.remove()
 		}
-	})
+	}
 }
 
 func (m *rewarmManager) reserveHistory() bool {
@@ -206,11 +250,9 @@ func (g *Gateway) rewarmEnabled(up *upstream) bool {
 	return false
 }
 
-func (g *Gateway) startRewarm(up *upstream, key [32]byte, payload map[string]json.RawMessage) *rewarmJob {
-	var model string
-	_ = json.Unmarshal(payload["model"], &model)
+func (g *Gateway) modelRewarm(up *upstream, model string) CacheRewarmConfig {
 	policy, overrides := g.rewarmPolicy(up)
-	return g.rewarm.begin(key, policy.forModel(overrides, model))
+	return policy.forModel(overrides, model)
 }
 
 func rewarmOptions(payload map[string]json.RawMessage) (map[string]json.RawMessage, bool) {

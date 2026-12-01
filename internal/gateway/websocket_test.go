@@ -32,6 +32,18 @@ func openWS(t *testing.T, g *Gateway) *websocket.Conn {
 	return c
 }
 
+func assertWebSocketIngress(t *testing.T, g *Gateway, total, generateFalse int) {
+	t.Helper()
+	response := request(t, g, http.MethodGet, "/stats", "")
+	var stats map[string]int
+	if err := json.Unmarshal(response.Body.Bytes(), &stats); err != nil {
+		t.Fatal(err)
+	}
+	if stats["ws_response_create_received"] != total || stats["ws_response_create_generate_false_received"] != generateFalse {
+		t.Fatalf("unexpected WebSocket ingress counts: %v", stats)
+	}
+}
+
 func sendWS(t *testing.T, c *websocket.Conn, event wsObject) {
 	t.Helper()
 	b, err := json.Marshal(event)
@@ -131,6 +143,7 @@ func TestWebSocketPrewarmAndHTTPContinuation(t *testing.T) {
 	if response["type"] != "response.completed" || calls.Load() != 2 {
 		t.Fatal(response, calls.Load())
 	}
+	assertWebSocketIngress(t, g, 2, 1)
 	id := response["response"].(map[string]any)["id"]
 	body, _ := json.Marshal(wsObject{"model": "vendor/test", "input": "final question", "previous_response_id": id})
 	if w := request(t, g, "POST", codexPath+"/responses", string(body)); w.Code != 200 || calls.Load() != 3 {
