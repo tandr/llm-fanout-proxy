@@ -18,19 +18,24 @@ func (g *Gateway) serveResponses(w http.ResponseWriter, r *http.Request, up *ups
 		handler.ServeHTTP(w, r)
 		return
 	}
-	key, identified := rewarmID(r, up, payload)
+	key, identified, activity := rewarmID(r, up, payload)
 	if !identified {
 		handler.ServeHTTP(w, r)
 		return
 	}
-	if isPrewarm(payload) {
-		g.rewarm.touch(key)
+	if activity.compacts(payload["input"]) {
+		g.rewarm.invalidate(key, activity.rewarmWindow)
+		handler.ServeHTTP(w, r)
+		return
+	}
+	if activity.maintenance(payload) {
+		g.rewarm.touch(key, activity.rewarmWindow)
 		handler.ServeHTTP(w, r)
 		return
 	}
 	var model string
 	_ = json.Unmarshal(payload["model"], &model)
-	job := g.rewarm.begin(key, g.modelRewarm(up, model))
+	job := g.rewarm.begin(key, g.modelRewarm(up, model), activity.rewarmWindow, nil)
 	if job == nil {
 		handler.ServeHTTP(w, r)
 		return
@@ -52,12 +57,13 @@ func (g *Gateway) serveResponses(w http.ResponseWriter, r *http.Request, up *ups
 
 type rewarmHTTPObserver struct {
 	http.ResponseWriter
-	format   string
-	record   []byte
-	overflow bool
-	event    bool
-	data     bool
-	done     bool
+	format    string
+	record    []byte
+	overflow  bool
+	event     string
+	data      bool
+	done      bool
+	generated bool
 }
 
 func (o *rewarmHTTPObserver) Unwrap() http.ResponseWriter { return o.ResponseWriter }
@@ -108,20 +114,32 @@ func (o *rewarmHTTPObserver) add(data []byte) {
 func (o *rewarmHTTPObserver) eventLine() {
 	line := bytes.TrimSuffix(o.record, []byte("\r"))
 	if len(line) == 0 {
-		o.done = o.event && o.data
-		o.event, o.data = false, false
+		o.done = o.event == "response.completed" && o.data
+		o.event, o.data = "", false
 		return
 	}
 	prefix, value, _ := bytes.Cut(line, []byte(":"))
 	switch string(prefix) {
 	case "event":
-		o.event = string(bytes.TrimSpace(value)) == "response.completed"
+		o.event = string(bytes.TrimSpace(value))
 	case "data":
-		o.data = true
+		o.data = o.data || len(bytes.TrimSpace(value)) != 0
 		if !o.overflow {
-			var event struct{ Type string }
-			if json.Unmarshal(value, &event) == nil && event.Type == "response.completed" {
-				o.event = true
+			var event struct {
+				Type     string          `json:"type"`
+				Item     json.RawMessage `json:"item"`
+				Response rewarmOutput    `json:"response"`
+			}
+			if json.Unmarshal(value, &event) == nil {
+				if event.Type != "" {
+					o.event = event.Type
+				}
+				switch o.event {
+				case "response.output_item.done":
+					o.generated = o.generated || hasJSONValue(event.Item)
+				case "response.completed":
+					o.generated = o.generated || event.Response.generated()
+				}
 			}
 		}
 	}
@@ -129,11 +147,14 @@ func (o *rewarmHTTPObserver) eventLine() {
 
 func (o *rewarmHTTPObserver) completed() bool {
 	if o.format == "text/event-stream" {
-		return o.done
+		return o.done && o.generated
 	}
 	if o.format == "application/json" && !o.overflow {
-		var result struct{ Status string }
-		return json.Unmarshal(o.record, &result) == nil && result.Status == "completed"
+		var result struct {
+			Status string `json:"status"`
+			rewarmOutput
+		}
+		return json.Unmarshal(o.record, &result) == nil && result.Status == "completed" && result.generated()
 	}
 	return false
 }

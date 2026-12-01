@@ -208,6 +208,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
+	if r.URL.Path == codexPath+"/responses/compact" && r.Method == http.MethodPost {
+		g.compactResponses(r, body)
+	}
 	if r.URL.Path == codexPath+"/responses" && r.Method == http.MethodPost {
 		var payload map[string]json.RawMessage
 		if json.Unmarshal(body, &payload) != nil {

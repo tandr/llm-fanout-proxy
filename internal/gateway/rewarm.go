@@ -22,20 +22,23 @@ const (
 )
 
 type rewarmManager struct {
-	mu        sync.Mutex
-	jobs      map[[32]byte]*rewarmJob
-	history   int
-	afterFunc func(time.Duration, func()) rewarmTimer
-	attempts  int
-	accepted  int
-	failed    int
-	cancelled int
-	closed    bool
+	mu             sync.Mutex
+	jobs           map[[32]byte]*rewarmJob
+	histories      map[*rewarmHistory]struct{}
+	compactions    [2 * rewarmSlots]rewarmCompaction
+	nextCompaction int
+	afterFunc      func(time.Duration, func()) rewarmTimer
+	attempts       int
+	accepted       int
+	failed         int
+	cancelled      int
+	closed         bool
 }
 
 type rewarmJob struct {
 	owner     *rewarmManager
 	key       [32]byte
+	window    rewarmWindow
 	interval  time.Duration
 	remaining int
 	ping      func(context.Context) bool
@@ -49,11 +52,29 @@ type rewarmCall struct {
 	cancel context.CancelFunc
 }
 
-func (m *rewarmManager) begin(key [32]byte, cfg CacheRewarmConfig) *rewarmJob {
+func (m *rewarmManager) begin(key [32]byte, cfg CacheRewarmConfig, window rewarmWindow, history *rewarmHistory) *rewarmJob {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if history != nil && history.stale.Load() {
+		return nil
+	}
+	if m.windowBlocked(key, window) {
+		if history != nil {
+			history.stale.Store(true)
+		}
+		return nil
+	}
 	if old := m.jobs[key]; old != nil {
+		if window.Number != nil && old.window.Number != nil && *window.Number < *old.window.Number {
+			if history != nil {
+				history.stale.Store(true)
+			}
+			return nil
+		}
 		old.remove()
+	}
+	if history != nil {
+		history.window = window
 	}
 	if m.closed || !cfg.enabled() || len(m.jobs) >= rewarmSlots {
 		return nil
@@ -61,15 +82,15 @@ func (m *rewarmManager) begin(key [32]byte, cfg CacheRewarmConfig) *rewarmJob {
 	if m.jobs == nil {
 		m.jobs = make(map[[32]byte]*rewarmJob)
 	}
-	job := &rewarmJob{owner: m, key: key, interval: *cfg.Interval, remaining: *cfg.MaxPings}
+	job := &rewarmJob{owner: m, key: key, window: window, interval: *cfg.Interval, remaining: *cfg.MaxPings}
 	m.jobs[key] = job
 	return job
 }
 
-func (m *rewarmManager) touch(key [32]byte) {
+func (m *rewarmManager) touch(key [32]byte, window rewarmWindow) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if job := m.jobs[key]; job != nil && job.ping != nil {
+	if job := m.jobs[key]; job != nil && job.ping != nil && !m.windowBlocked(key, window) {
 		job.schedule()
 	}
 }
@@ -160,20 +181,24 @@ func (j *rewarmJob) run(call *rewarmCall) {
 	}
 }
 
-func (m *rewarmManager) reserveHistory() bool {
+func (m *rewarmManager) reserveHistory(key [32]byte, window rewarmWindow) *rewarmHistory {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.closed || m.history >= rewarmSlots {
-		return false
+	if m.closed || len(m.histories) >= rewarmSlots || m.windowBlocked(key, window) {
+		return nil
 	}
-	m.history++
-	return true
+	if m.histories == nil {
+		m.histories = make(map[*rewarmHistory]struct{})
+	}
+	history := &rewarmHistory{key: key, window: window}
+	m.histories[history] = struct{}{}
+	return history
 }
 
-func (m *rewarmManager) releaseHistory() {
+func (m *rewarmManager) releaseHistory(history *rewarmHistory) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.history--
+	delete(m.histories, history)
 }
 
 func (m *rewarmManager) addStats(stats map[string]int) {
@@ -194,13 +219,25 @@ func (m *rewarmManager) close() {
 	}
 }
 
-func rewarmID(r *http.Request, up *upstream, payload map[string]json.RawMessage) ([32]byte, bool) {
+func rewarmID(r *http.Request, up *upstream, payload map[string]json.RawMessage) ([32]byte, bool, rewarmActivity) {
 	var metadata struct {
 		ThreadID  string `json:"thread_id"`
 		SessionID string `json:"session_id"`
+		Turn      string `json:"x-codex-turn-metadata"`
 	}
 	_ = json.Unmarshal(payload["client_metadata"], &metadata)
+	if metadata.Turn == "" && r.Method == http.MethodPost {
+		metadata.Turn = r.Header.Get("X-Codex-Turn-Metadata")
+	}
+	var activity rewarmActivity
+	_ = json.Unmarshal([]byte(metadata.Turn), &activity)
+	if len(activity.ContextID) > 256 {
+		activity.ContextID = ""
+	}
 	thread := metadata.ThreadID
+	if thread == "" {
+		thread = activity.ThreadID
+	}
 	if thread == "" {
 		thread = r.Header.Get("Thread-Id")
 	}
@@ -208,10 +245,13 @@ func rewarmID(r *http.Request, up *upstream, payload map[string]json.RawMessage)
 		thread = metadata.SessionID
 	}
 	if thread == "" {
+		thread = activity.SessionID
+	}
+	if thread == "" {
 		thread = r.Header.Get("Session-Id")
 	}
 	if thread == "" || len(thread) > 256 {
-		return [32]byte{}, false
+		return [32]byte{}, false, activity
 	}
 
 	provider := "chatgpt"
@@ -222,12 +262,12 @@ func rewarmID(r *http.Request, up *upstream, payload map[string]json.RawMessage)
 	} else if auth == "" {
 		cookie = r.Header.Get("Cookie")
 		if cookie == "" {
-			return [32]byte{}, false
+			return [32]byte{}, false, activity
 		}
 	}
 	scope, _ := json.Marshal([]any{provider, thread, auth, cookie, r.Header.Values("ChatGPT-Account-ID"),
 		r.Header.Values("OpenAI-Organization"), r.Header.Values("OpenAI-Project")})
-	return sha256.Sum256(scope), true
+	return sha256.Sum256(scope), true, activity
 }
 
 func (g *Gateway) rewarmPolicy(up *upstream) (CacheRewarmConfig, []ModelOverride) {

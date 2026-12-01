@@ -12,20 +12,18 @@ type rewarmSocket struct {
 	request *http.Request
 	up      *upstream
 
-	mu       sync.Mutex
-	reserved bool
-	skip     bool
-	pending  *rewarmRequest
-	scope    [32]byte
-	model    string
-	id       string
-	history  []byte
+	mu      sync.Mutex
+	prefix  *rewarmHistory
+	skip    bool
+	pending *rewarmRequest
+	model   string
+	id      string
+	history []byte
 }
 
 type rewarmRequest struct {
 	job     *rewarmJob
 	payload map[string]json.RawMessage
-	scope   [32]byte
 	model   string
 	input   []byte
 	output  []byte
@@ -46,9 +44,9 @@ func (s *rewarmSocket) abandon() {
 	}
 	s.history = nil
 	s.id = ""
-	if s.reserved {
-		s.gateway.rewarm.releaseHistory()
-		s.reserved = false
+	if s.prefix != nil {
+		s.gateway.rewarm.releaseHistory(s.prefix)
+		s.prefix = nil
 	}
 }
 
@@ -76,74 +74,108 @@ func (s *rewarmSocket) create(payload map[string]json.RawMessage, size int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	scope, identified := rewarmID(s.request, s.up, payload)
-	real := !isPrewarm(payload)
-	if identified && !real {
-		s.gateway.rewarm.touch(scope)
-	}
-	if hasJSONValue(payload["stream_id"]) {
-		if identified && real {
-			s.gateway.rewarm.begin(scope, CacheRewarmConfig{})
+	scope, identified, activity := rewarmID(s.request, s.up, payload)
+	window := activity.rewarmWindow
+	named := hasJSONValue(payload["stream_id"])
+	if activity.compacts(payload["input"]) {
+		if identified {
+			s.gateway.rewarm.invalidate(scope, window)
+		}
+		if !named {
+			s.abandon()
+			s.pending = &rewarmRequest{}
 		}
 		return
 	}
-
-	var model, parent string
-	_ = json.Unmarshal(payload["model"], &model)
-	policy := s.gateway.modelRewarm(s.up, model)
-	var job *rewarmJob
-	if identified && real {
-		job = s.gateway.rewarm.begin(scope, policy)
+	real := !activity.maintenance(payload)
+	if identified && !real {
+		s.gateway.rewarm.touch(scope, window)
+	}
+	delta := hasJSONValue(payload["previous_response_id"])
+	var parent string
+	var parentPrefix *rewarmHistory
+	if delta {
+		_ = json.Unmarshal(payload["previous_response_id"], &parent)
+		if parent != "" && parent == s.id && s.prefix != nil && scope == s.prefix.key && !window.differs(s.prefix.window) {
+			parentPrefix = s.prefix
+			if window.Number == nil {
+				window.Number = parentPrefix.window.Number
+			}
+			if window.ContextID == "" {
+				window.ContextID = parentPrefix.window.ContextID
+			}
+		}
+	}
+	cancelIdle := func() {
+		if identified && real {
+			// An unstamped request can still name a parent already invalidated by compaction.
+			var history *rewarmHistory
+			if activity.Number == nil && activity.ContextID == "" {
+				history = parentPrefix
+			}
+			s.gateway.rewarm.begin(scope, CacheRewarmConfig{}, window, history)
+		}
+	}
+	if named {
+		cancelIdle()
+		return
 	}
 	if s.skip || s.pending != nil {
 		// Codex sends one request at a time on its unnamed lane.
+		cancelIdle()
 		s.skip = true
 		s.abandon()
-		job.finish(nil)
 		return
 	}
-	if !real && s.id != "" {
-		// Keep the latest real response as the continuation baseline.
-		s.pending = &rewarmRequest{}
-		return
-	}
-	if !identified || !policy.enabled() {
+	if s.prefix != nil && s.prefix.stale.Load() {
 		s.abandon()
+	}
+	if !real && (s.id != "" || activity.TurnTrigger == "cache_keepalive") {
+		// Client maintenance can keep the latest real response as the baseline.
 		s.pending = &rewarmRequest{}
 		return
 	}
+
+	var model string
+	_ = json.Unmarshal(payload["model"], &model)
+	policy := s.gateway.modelRewarm(s.up, model)
 	input, array := arrayItems(payload["input"])
 	if !hasJSONValue(payload["input"]) {
 		array = true
 	}
-	if !array || size > rewarmBodyLimit || hasJSONValue(payload["conversation"]) {
+	if !identified || !policy.enabled() || !array || size > rewarmBodyLimit || hasJSONValue(payload["conversation"]) {
+		cancelIdle()
 		s.abandon()
-		job.finish(nil)
+		s.pending = &rewarmRequest{}
 		return
 	}
-	if hasJSONValue(payload["previous_response_id"]) {
-		if json.Unmarshal(payload["previous_response_id"], &parent) != nil || parent == "" ||
-			parent != s.id || scope != s.scope || model != s.model || len(s.history)+size+1 > rewarmBodyLimit {
+	if delta {
+		if s.prefix == nil || parentPrefix == nil || model != s.model || len(s.history)+size+1 > rewarmBodyLimit {
+			cancelIdle()
 			s.abandon()
-			job.finish(nil)
+			s.pending = &rewarmRequest{}
 			return
 		}
 		input = appendItems(s.history, input)
 		size += len(s.history) + 1
+	} else {
+		s.abandon()
+		s.prefix = s.gateway.rewarm.reserveHistory(scope, window)
 	}
-	if !s.reserved {
-		s.reserved = s.gateway.rewarm.reserveHistory()
-		if !s.reserved {
-			s.pending = &rewarmRequest{}
-			job.finish(nil)
-			return
-		}
+	if s.prefix == nil {
+		cancelIdle()
+		s.pending = &rewarmRequest{}
+		return
+	}
+	var job *rewarmJob
+	if real {
+		job = s.gateway.rewarm.begin(scope, policy, window, s.prefix)
 	}
 	s.history = nil
 	s.id = ""
 	delete(payload, "input")
 	delete(payload, "previous_response_id")
-	s.pending = &rewarmRequest{job: job, payload: payload, scope: scope, model: model, input: input, size: size}
+	s.pending = &rewarmRequest{job: job, payload: payload, model: model, input: input, size: size}
 }
 
 func (s *rewarmSocket) event(data []byte) {
@@ -155,6 +187,11 @@ func (s *rewarmSocket) event(data []byte) {
 	pending := s.pending
 	if pending == nil {
 		return
+	}
+	if pending.payload != nil && s.prefix.stale.Load() {
+		s.abandon()
+		pending = &rewarmRequest{}
+		s.pending = pending
 	}
 	if pending.payload == nil {
 		var event struct {
@@ -178,8 +215,8 @@ func (s *rewarmSocket) event(data []byte) {
 		StreamID json.RawMessage `json:"stream_id"`
 		Item     json.RawMessage `json:"item"`
 		Response struct {
-			ID     string          `json:"id"`
-			Output json.RawMessage `json:"output"`
+			ID string `json:"id"`
+			rewarmOutput
 		} `json:"response"`
 	}
 	if json.Unmarshal(data, &event) != nil {
@@ -198,12 +235,14 @@ func (s *rewarmSocket) event(data []byte) {
 		pending.output = appendItems(pending.output, event.Item)
 	case "response.completed":
 		s.pending = nil
-		if pending.job != nil {
+		if pending.job != nil && (len(pending.output) != 0 || event.Response.generated()) {
 			input := make([]byte, 0, len(pending.input)+2)
 			input = append(input, '[')
 			input = append(input, pending.input...)
 			pending.payload["input"] = append(input, ']')
 			pending.job.finish(s.gateway.rewarmPing(s.request, s.up, pending.payload))
+		} else {
+			pending.job.finish(nil)
 		}
 		output := pending.output
 		if len(output) == 0 {
@@ -211,7 +250,7 @@ func (s *rewarmSocket) event(data []byte) {
 		}
 		if event.Response.ID != "" && len(event.Response.ID) <= 256 &&
 			len(pending.input)+len(output)+1 <= rewarmBodyLimit {
-			s.scope, s.model, s.id = pending.scope, pending.model, event.Response.ID
+			s.model, s.id = pending.model, event.Response.ID
 			s.history = appendItems(pending.input, output)
 		}
 	case "response.failed", "response.incomplete", "error":

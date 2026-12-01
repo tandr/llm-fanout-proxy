@@ -119,7 +119,7 @@ func TestCacheRewarmExternalHTTP(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":1}}}\n")
 		w.(http.Flusher).Flush()
 		_, _ = io.WriteString(w, "\n")
 	}, "responses")
@@ -185,7 +185,11 @@ func TestCacheRewarmNativeWebSocket(t *testing.T) {
 			if n == 1 {
 				_ = wsWrite(r.Context(), conn, []byte(`{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":"answer"}}`))
 			}
-			_ = wsWrite(r.Context(), conn, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"%d","output":[]}}`, n)))
+			outputTokens := 0
+			if n > 0 {
+				outputTokens = 1
+			}
+			_ = wsWrite(r.Context(), conn, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"%d","output":[],"usage":{"output_tokens":%d}}}`, n, outputTokens)))
 		}
 	}, nil, "")
 	daybreak := true
@@ -247,19 +251,19 @@ func TestCacheRewarmResetIsolatedByAuth(t *testing.T) {
 	r := httptest.NewRequest(http.MethodPost, codexPath+"/responses", nil)
 	r.Header.Set("Thread-Id", "thread")
 	r.Header.Set("Authorization", "Bearer first")
-	first, ok := rewarmID(r, nil, nil)
+	first, ok, _ := rewarmID(r, nil, nil)
 	if !ok {
 		t.Fatal("thread was unidentified")
 	}
 	r.Header.Set("Authorization", "Bearer second")
-	second, ok := rewarmID(r, nil, nil)
+	second, ok, _ := rewarmID(r, nil, nil)
 	if !ok || first == second {
 		t.Fatal("native credentials shared rewarm state")
 	}
 
 	cfg := rewarmConfig(time.Millisecond, 2)
 	started, cancelled, others := make(chan struct{}), make(chan struct{}), make(chan struct{}, 2)
-	old := m.begin(first, cfg)
+	old := m.begin(first, cfg, rewarmWindow{}, nil)
 	old.finish(func(ctx context.Context) bool {
 		close(started)
 		<-ctx.Done()
@@ -271,11 +275,11 @@ func TestCacheRewarmResetIsolatedByAuth(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("expected an active prewarm")
 	}
-	m.begin(second, cfg).finish(func(ctx context.Context) bool {
+	m.begin(second, cfg, rewarmWindow{}, nil).finish(func(ctx context.Context) bool {
 		others <- struct{}{}
 		return false
 	})
-	m.begin(first, CacheRewarmConfig{})
+	m.begin(first, CacheRewarmConfig{}, rewarmWindow{}, nil)
 	select {
 	case <-cancelled:
 	case <-time.After(time.Second):
@@ -330,7 +334,7 @@ func TestCacheRewarmClientActivityPostponesHTTPAndWebSocket(t *testing.T) {
 			g, _, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+					_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":1}}}\n\n")
 					return
 				}
 				conn, err := websocket.Accept(w, r, nil)
@@ -426,7 +430,7 @@ func TestCacheRewarmClientActivityCancelsInFlightPing(t *testing.T) {
 	defer stop()
 	started, finished := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	m.begin(key, rewarmConfig(time.Millisecond, 2)).finish(func(ctx context.Context) bool {
+	m.begin(key, rewarmConfig(time.Millisecond, 2), rewarmWindow{}, nil).finish(func(ctx context.Context) bool {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-ctx.Done()
@@ -444,7 +448,7 @@ func TestCacheRewarmClientActivityCancelsInFlightPing(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("ping did not start")
 	}
-	m.touch(key)
+	m.touch(key, rewarmWindow{})
 	select {
 	case <-finished:
 	case <-ctx.Done():
@@ -466,7 +470,7 @@ func TestCacheRewarmSkipsDisabledModelHistory(t *testing.T) {
 	req.Header.Set("Thread-Id", "thread")
 	s := rewarmSocket{gateway: g, request: req}
 	s.create(map[string]json.RawMessage{"input": json.RawMessage(`["prompt"]`), "model": json.RawMessage(`"disabled-model"`)}, 100)
-	if s.pending == nil || s.pending.payload != nil || len(s.pending.input) > 0 || s.reserved {
+	if s.pending == nil || s.pending.payload != nil || len(s.pending.input) > 0 || s.prefix != nil {
 		t.Fatal("retained a disabled model's prompt")
 	}
 	s.event([]byte(`{"type":"response.completed","response":{"id":"disabled","output":[]}}`))

@@ -58,11 +58,22 @@ Its effect on native prompt-cache lifetime is unverified. The interval and ping
 count control scheduling only. OpenAI documents cache lifetimes for supported
 public API models. [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
 
-After a completed request, the timer starts for the conversation and credential.
-A new real request replaces the schedule. A matching client prewarm postpones
-the next ping by one interval, cancels an in-flight ping, and keeps the same
-prompt and remaining ping count. A failed ping ends the schedule. A completed
-request can keep its timer after the client disconnects.
+A completed sample with generated output starts the timer for its conversation
+and credential. A new real request replaces the schedule. A matching client
+prewarm or Codex cache keepalive postpones the next ping by one interval and
+cancels any in-flight ping. It preserves the saved prompt and remaining ping
+count. A failed ping ends the schedule. A completed sample can keep its timer
+after the client disconnects.
+
+The proxy cancels rewarming and invalidates the saved context when it sees
+`/responses/compact`, Codex compaction metadata, or a `compaction_trigger`
+input item. Compaction is forwarded normally. Only a fresh completed sample
+with generated output can start the timer again. The proxy uses Codex window
+metadata when available to reject late work from an older context. Without
+window metadata, it can invalidate captured work but cannot identify a later
+full request as stale. A purely local compaction produces no wire signal when
+it installs the new context.
+
 Rewarming uses in-memory prompts up to 8 MiB and needs a Codex thread or session
 ID. An incremental WebSocket request needs a matching parent observed on the
 same connection. HTTP continuations, named WebSocket streams, and explicit-only
