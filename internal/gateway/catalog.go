@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path"
 	"strings"
 	"time"
 )
@@ -61,7 +60,8 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	var instructions json.RawMessage
 	var messages json.RawMessage
-	for _, row := range rows {
+	nativePrograms := map[string]string{}
+	for i, row := range rows {
 		var m map[string]json.RawMessage
 		if json.Unmarshal(row, &m) != nil {
 			continue
@@ -70,6 +70,14 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(m["slug"], &slug)
 		if slug != "" {
 			seen[slug] = true
+			if programs, present := m["available_access_programs"]; present {
+				if override := modelOverride(g.config.Native.ModelOverrides, slug); override != nil && override.Daybreak != nil {
+					captureDaybreakProgram(programs, override, slug, nativePrograms)
+					// Omit metadata so Codex's TUI and helpers leave default selection to the gateway.
+					delete(m, "available_access_programs")
+					rows[i], _ = json.Marshal(m)
+				}
+			}
 		}
 		var text string
 		if len(instructions) == 0 && json.Unmarshal(m["base_instructions"], &text) == nil && text != "" {
@@ -81,6 +89,9 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 				messages = m["model_messages"]
 			}
 		}
+	}
+	if len(g.config.Native.ModelOverrides) > 0 && !g.config.ExternalOnly {
+		g.daybreakCatalog.remember(daybreakCaller(nil, r.Header), nativePrograms)
 	}
 	for _, cfg := range g.config.Providers {
 		up := g.providers[cfg.Prefix]
@@ -113,13 +124,15 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 		}
 		var discovered struct {
 			Data []struct {
-				ID string `json:"id"`
+				ID                      string          `json:"id"`
+				AvailableAccessPrograms json.RawMessage `json:"available_access_programs"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(raw, &discovered) != nil || discovered.Data == nil {
 			writeError(w, 502, fmt.Sprintf("provider %s model catalog is invalid", cfg.Prefix))
 			return
 		}
+		programs := map[string]string{}
 		for _, model := range discovered.Data {
 			id := model.ID
 			if id == "" {
@@ -131,6 +144,9 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seen[id] = true
+			if cfg.Protocol == "responses" && len(model.AvailableAccessPrograms) > 0 {
+				captureDaybreakProgram(model.AvailableAccessPrograms, modelOverride(cfg.ModelOverrides, model.ID), model.ID, programs)
+			}
 			row := catalogRow(id, cfg)
 			if len(instructions) > 0 {
 				row["base_instructions"] = instructions
@@ -140,6 +156,9 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 			}
 			encoded, _ := json.Marshal(row)
 			rows = append(rows, encoded)
+		}
+		if cfg.Protocol == "responses" && len(cfg.ModelOverrides) > 0 {
+			g.daybreakCatalog.remember(daybreakCaller(up, r.Header), programs)
 		}
 	}
 	catalog["models"], _ = json.Marshal(rows)
@@ -181,12 +200,7 @@ func catalogRow(id string, cfg Provider) map[string]any {
 	// Codex requires an instruction template even without a native catalog to inherit.
 	row["base_instructions"] = "You are a coding assistant. Follow the user's instructions and use the available tools to complete their request."
 	rawID := strings.TrimPrefix(id, cfg.Prefix+"/")
-	// First matching override wins, allowing specific models before family patterns.
-	for _, override := range cfg.ModelOverrides {
-		match, _ := path.Match(override.Pattern, rawID)
-		if !match {
-			continue
-		}
+	if override := modelOverride(cfg.ModelOverrides, rawID); override != nil {
 		if override.ContextWindow > 0 {
 			row["context_window"] = override.ContextWindow
 		}
@@ -198,7 +212,6 @@ func catalogRow(id string, cfg Provider) map[string]any {
 		if len(override.ReasoningLevels) > 0 {
 			row["default_reasoning_level"] = override.ReasoningLevels[0]
 		}
-		break
 	}
 	return row
 }

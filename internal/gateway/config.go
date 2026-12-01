@@ -10,6 +10,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -20,27 +21,83 @@ type Config struct {
 	Native       NativeConfig `yaml:"native"`
 	Providers    []Provider   `yaml:"providers"`
 	ExternalOnly bool         `yaml:"-"`
+	NativeOnly   bool         `yaml:"-"`
 }
 type NativeConfig struct {
-	BaseURL string `yaml:"base_url"`
+	BaseURL        string            `yaml:"base_url"`
+	CacheRewarm    CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
+	ModelOverrides []ModelOverride   `yaml:"model_overrides,omitempty"`
 }
 type Provider struct {
-	Prefix         string          `yaml:"prefix"`
-	BaseURL        string          `yaml:"base_url"`
-	APIKeyEnv      string          `yaml:"api_key_env"`
-	Protocol       string          `yaml:"protocol"`
-	ModelOverrides []ModelOverride `yaml:"model_overrides,omitempty"`
+	Prefix         string            `yaml:"prefix"`
+	BaseURL        string            `yaml:"base_url"`
+	APIKeyEnv      string            `yaml:"api_key_env"`
+	Protocol       string            `yaml:"protocol"`
+	CacheRewarm    CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
+	ModelOverrides []ModelOverride   `yaml:"model_overrides,omitempty"`
 }
 type ModelOverride struct {
-	Pattern         string   `yaml:"pattern"`
-	ContextWindow   int      `yaml:"context_window,omitempty"`
-	ReasoningLevels []string `yaml:"reasoning_levels,omitempty"`
+	Pattern         string            `yaml:"pattern"`
+	ContextWindow   int               `yaml:"context_window,omitempty"`
+	ReasoningLevels []string          `yaml:"reasoning_levels,omitempty"`
+	Daybreak        *bool             `yaml:"daybreak,omitempty"`
+	CacheRewarm     CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
+}
+
+type CacheRewarmConfig struct {
+	Interval *time.Duration `yaml:"interval,omitempty"`
+	MaxPings *int           `yaml:"max_pings,omitempty"`
+}
+
+func (c CacheRewarmConfig) with(override CacheRewarmConfig) CacheRewarmConfig {
+	if override.Interval != nil {
+		c.Interval = override.Interval
+	}
+	if override.MaxPings != nil {
+		c.MaxPings = override.MaxPings
+	}
+	return c
+}
+
+func (c CacheRewarmConfig) forModel(overrides []ModelOverride, model string) CacheRewarmConfig {
+	if override := modelOverride(overrides, model); override != nil {
+		return c.with(override.CacheRewarm)
+	}
+	return c
+}
+
+func (c CacheRewarmConfig) enabled() bool {
+	return c.MaxPings != nil && *c.MaxPings > 0
+}
+
+func (c CacheRewarmConfig) validate(responses bool) error {
+	if (c.Interval != nil && *c.Interval < 0) || (c.MaxPings != nil && *c.MaxPings < 0) {
+		return fmt.Errorf("cache_rewarm interval and max_pings must be nonnegative")
+	}
+	if c.enabled() {
+		if !responses {
+			return fmt.Errorf("cache_rewarm requires a Responses provider that supports prewarming")
+		}
+		if c.Interval == nil || *c.Interval == 0 {
+			return fmt.Errorf("cache_rewarm needs a positive interval when max_pings is positive")
+		}
+	}
+	return nil
 }
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+const nativeBaseURL = "https://chatgpt.com/backend-api/codex"
+
 func Load(path string) (Config, error) {
-	var cfg Config
+	return load(path, Config{})
+}
+
+func LoadNative(path string) (Config, error) {
+	return load(path, Config{NativeOnly: true})
+}
+
+func load(path string, cfg Config) (Config, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return cfg, err
@@ -72,14 +129,23 @@ func (c *Config) Validate() error {
 	if err != nil || (host != "localhost" && (net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback())) {
 		return fmt.Errorf("listen must be a loopback host:port")
 	}
-	if !envName.MatchString(c.APIKeyEnv) {
-		return fmt.Errorf("api_key_env must be an environment variable name")
-	}
 	if c.Native.BaseURL == "" {
-		c.Native.BaseURL = "https://chatgpt.com/backend-api/codex"
+		c.Native.BaseURL = nativeBaseURL
+	}
+	if c.NativeOnly {
+		if c.ExternalOnly || strings.TrimSuffix(c.Native.BaseURL, "/") != nativeBaseURL {
+			return fmt.Errorf("native-only requires the default ChatGPT base URL and cannot serve external providers")
+		}
+		c.APIKeyEnv = ""
+		c.Providers = nil
+	} else if !envName.MatchString(c.APIKeyEnv) {
+		return fmt.Errorf("api_key_env must be an environment variable name")
 	}
 	if _, err := parseBase(c.Native.BaseURL); err != nil {
 		return fmt.Errorf("native base_url: %w", err)
+	}
+	if err := validateModelSettings(c.Native.CacheRewarm, c.Native.ModelOverrides, true); err != nil {
+		return fmt.Errorf("native: %w", err)
 	}
 	seen := map[string]bool{"chatgpt": true}
 	for _, p := range c.Providers {
@@ -98,21 +164,48 @@ func (c *Config) Validate() error {
 		default:
 			return fmt.Errorf("provider %s has unsupported protocol %q", p.Prefix, p.Protocol)
 		}
-		for _, m := range p.ModelOverrides {
-			if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
-				return fmt.Errorf("provider %s has invalid model override", p.Prefix)
-			}
-			for _, level := range m.ReasoningLevels {
-				switch level {
-				case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-				default:
-					return fmt.Errorf("provider %s has invalid reasoning level %q", p.Prefix, level)
-				}
-			}
+		if err := validateModelSettings(p.CacheRewarm, p.ModelOverrides, p.Protocol == "responses"); err != nil {
+			return fmt.Errorf("provider %s: %w", p.Prefix, err)
 		}
 	}
 	return nil
 }
+
+func validateModelSettings(rewarm CacheRewarmConfig, overrides []ModelOverride, responses bool) error {
+	if err := rewarm.validate(responses); err != nil {
+		return err
+	}
+	for _, m := range overrides {
+		if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
+			return fmt.Errorf("invalid model override")
+		}
+		if m.Daybreak != nil && *m.Daybreak && !responses {
+			return fmt.Errorf("daybreak requires a Responses upstream")
+		}
+		for _, level := range m.ReasoningLevels {
+			switch level {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return fmt.Errorf("invalid reasoning level %q", level)
+			}
+		}
+		if err := rewarm.with(m.CacheRewarm).validate(responses); err != nil {
+			return fmt.Errorf("model %q: %w", m.Pattern, err)
+		}
+	}
+	return nil
+}
+
+func modelOverride(overrides []ModelOverride, rawID string) *ModelOverride {
+	// First matching override wins, allowing specific models before family patterns.
+	for i := range overrides {
+		if match, _ := path.Match(overrides[i].Pattern, rawID); match {
+			return &overrides[i]
+		}
+	}
+	return nil
+}
+
 func parseBase(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

@@ -24,6 +24,54 @@ separate from the provider keys.
 Set the provider's `protocol` to `responses` for passthrough or
 `chat_completions` for translation.
 
+## Prompt cache rewarming
+
+Rewarming is off unless you set a positive `max_pings` and `interval`.
+A provider's defaults go under `native.cache_rewarm` or the corresponding
+`providers` entry. The first matching `model_overrides` entry can replace
+either setting. Match the upstream model ID without the fanout prefix.
+Set `max_pings: 0` to disable rewarming for a model.
+
+```yaml
+providers:
+  - prefix: openai
+    base_url: https://api.openai.com/v1
+    api_key_env: OPENAI_API_KEY
+    protocol: responses
+    cache_rewarm:
+      interval: 20m
+    model_overrides:
+      - pattern: your-verified-model
+        cache_rewarm:
+          max_pings: 2
+```
+
+For an external Responses provider, enable rewarming on models that support
+`prompt_cache_options.prewarm`. Chat Completions providers cannot enable it.
+A ping uses the same model, prompt cache key and upstream credentials as the
+real request. The proxy sends it separately from the conversation and requests
+no generation and no stored response.
+
+Native ChatGPT uses a separate WebSocket with `generate: false` and preserves
+the request's cache options. The backend can accept this request without output.
+Its effect on native prompt-cache lifetime is unverified. The interval and ping
+count control scheduling only. OpenAI documents cache lifetimes for supported
+public API models. [OpenAI prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)
+
+After a completed request, the timer starts for the conversation and credential.
+A new real request replaces the schedule. A matching client prewarm postpones
+the next ping by one interval, cancels an in-flight ping, and keeps the same
+prompt and remaining ping count. A failed ping ends the schedule. A completed
+request can keep its timer after the client disconnects.
+Rewarming uses in-memory prompts up to 8 MiB and needs a Codex thread or session
+ID. An incremental WebSocket request needs a matching parent observed on the
+same connection. HTTP continuations, named WebSocket streams, and explicit-only
+cache policies are skipped. `/stats` reports attempts, accepted no-output
+responses, failures and cancellations. `ws_response_create_received` counts
+accepted client WebSocket creates, and
+`ws_response_create_generate_false_received` counts those with `generate: false`.
+The WebSocket ingress counters exclude pings sent by the proxy.
+
 ## Connect Codex
 
 Add this to your Codex `config.toml`:
@@ -54,6 +102,19 @@ in the YAML. The launcher generates that key and reads provider exports from
 Run `codexx --fanout`. After replacing the binary or changing transport settings,
 run `codexx --fanout app-server daemon restart` and start a new session.
 
+### Native OpenAI only
+
+`llm-fanout-proxy -native-only -config openai-fanout.yaml` accepts native
+Codex requests on loopback and connects to `https://chatgpt.com/backend-api/codex`.
+Each request supplies its own ChatGPT authorization and account ID. The
+gateway uses no configured provider credentials and serves only native models.
+Use a separate direct connection for API-key or managed ChatGPT accounts.
+
+`codexx` uses this mode for eligible OpenAI sessions when
+`~/.config/openai-fanout.yaml` exists. It sets the built-in provider's
+`openai_base_url` to the local proxy and disables HTTP request compression.
+The OpenAI app-server still uses `openai.sock`.
+
 ## Model routing
 
 Unprefixed native model IDs and IDs starting with `chatgpt/` go to ChatGPT.
@@ -62,9 +123,27 @@ with the prefix stripped. Each request goes to one upstream. HTTP can switch
 upstreams between requests. A WebSocket stays with the upstream selected on
 its first request.
 
-The proxy merges the native and external model catalogs on demand. Use
-`model_overrides` to set context windows or reasoning levels for upstream model
-IDs. The first matching pattern wins.
+The proxy merges the native and external model catalogs on demand. For external
+models, `model_overrides` can set context windows or reasoning levels. Patterns
+match upstream model IDs, and the first match wins.
+
+For native or Responses providers, a rule with `daybreak: true` selects Daybreak
+when the client omits an access program. The proxy prefers the upstream model's
+advertised Daybreak program and requests Blue when discovery has no program
+metadata. The upstream still enforces entitlement. A rule with `daybreak: false`
+leaves omitted programs alone and rejects explicit Daybreak requests. Explicit
+Standard requests pass through either rule. The proxy omits access-program
+metadata on controlled models so the Codex TUI and helpers defer their default
+selection to the proxy.
+
+```yaml
+native:
+  model_overrides:
+    - pattern: your-daybreak-model-id
+      daybreak: true
+    - pattern: "*"
+      daybreak: false
+```
 
 ## Chat Completions limits
 

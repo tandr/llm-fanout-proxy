@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -25,37 +26,44 @@ const requestLimit = 64 << 20
 const catalogLimit = 16 << 20
 
 type Gateway struct {
-	config    Config
-	key       string
-	native    *httputil.ReverseProxy
-	providers map[string]*upstream
-	client    *http.Client
-	history   *bridge.History
-	wsMu      sync.Mutex
-	sockets   map[*websocket.Conn]struct{}
-	closed    bool
+	config          Config
+	key             string
+	native          *httputil.ReverseProxy
+	providers       map[string]*upstream
+	client          *http.Client
+	daybreakCatalog daybreakCatalogCache
+	history         *bridge.History
+	rewarm          rewarmManager
+	wsMu            sync.Mutex
+	sockets         map[*http.Request]context.CancelFunc
+	wsCreates       int
+	wsGenerateFalse int
+	closed          bool
 }
 type upstream struct {
 	config    Provider
 	key       string
 	base      *url.URL
 	handler   http.Handler
-	websocket func(context.Context, *websocket.Conn, []byte)
+	websocket func(context.Context, *websocket.Conn, []byte, func(bool))
 }
 
 func New(cfg Config) (*Gateway, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	key := os.Getenv(cfg.APIKeyEnv)
-	if strings.TrimSpace(key) == "" {
-		return nil, fmt.Errorf("environment variable %s is empty", cfg.APIKeyEnv)
+	var key string
+	if !cfg.NativeOnly {
+		key = os.Getenv(cfg.APIKeyEnv)
+		if strings.TrimSpace(key) == "" {
+			return nil, fmt.Errorf("environment variable %s is empty", cfg.APIKeyEnv)
+		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.DisableCompression = true
 	transport.ResponseHeaderTimeout = 2 * time.Minute
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	g := &Gateway{config: cfg, key: key, providers: map[string]*upstream{}, client: client, history: bridge.NewHistory(), sockets: make(map[*websocket.Conn]struct{})}
+	g := &Gateway{config: cfg, key: key, providers: map[string]*upstream{}, client: client, history: bridge.NewHistory(), sockets: make(map[*http.Request]context.CancelFunc)}
 	base, _ := parseBase(cfg.Native.BaseURL)
 	g.native = proxy(base, codexPath, "", false, transport)
 	for _, p := range cfg.Providers {
@@ -133,13 +141,38 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/stats" && r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(g.history.Stats())
+		stats := g.history.Stats()
+		g.rewarm.addStats(stats)
+		g.wsMu.Lock()
+		stats["ws_response_create_received"] = g.wsCreates
+		stats["ws_response_create_generate_false_received"] = g.wsGenerateFalse
+		g.wsMu.Unlock()
+		_ = json.NewEncoder(w).Encode(stats)
 		return
 	}
-	supplied := token(r.Header.Get("X-Litellm-Api-Key"))
-	if supplied == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(g.key)) != 1 {
-		writeError(w, 401, "invalid gateway credential")
-		return
+	if g.config.NativeOnly {
+		authorization := strings.Fields(r.Header.Get("Authorization"))
+		if len(r.Header.Values("Authorization")) != 1 || len(authorization) != 2 ||
+			(!strings.EqualFold(authorization[0], "Bearer") && !strings.EqualFold(authorization[0], "AgentAssertion")) ||
+			strings.TrimSpace(r.Header.Get("ChatGPT-Account-Id")) == "" {
+			writeError(w, 401, "ChatGPT authorization and account ID are required")
+			return
+		}
+		if r.Header.Get("X-OpenAI-Fedramp") != "" || r.Header.Get("X-OpenAI-Internal-Codex-Residency") != "" ||
+			r.Header.Get("X-OpenAI-Account-Routing-Override") != "" {
+			writeError(w, 403, "managed ChatGPT routing requires a direct connection")
+			return
+		}
+		if r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
+			writeError(w, 404, "unknown endpoint")
+			return
+		}
+	} else {
+		supplied := token(r.Header.Get("X-Litellm-Api-Key"))
+		if supplied == "" || subtle.ConstantTimeCompare([]byte(supplied), []byte(g.key)) != 1 {
+			writeError(w, 401, "invalid gateway credential")
+			return
+		}
 	}
 	if r.URL.Path != codexPath && !strings.HasPrefix(r.URL.Path, codexPath+"/") {
 		writeError(w, 404, "unknown endpoint")
@@ -154,7 +187,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.catalog(w, r)
 		return
 	}
-	if r.URL.Path == codexPath+"/responses" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if r.URL.Path == codexPath+"/responses" &&
+		((r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")) ||
+			(g.config.NativeOnly && requestsUpgrade(r.Header))) {
 		g.serveWebSocket(w, r)
 		return
 	}
@@ -192,11 +227,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if up.config.Protocol == "responses" {
+				if _, err := g.applyModelDaybreak(payload, modelID, up, r.Header); err != nil {
+					writeError(w, 400, err.Error())
+					return
+				}
 				payload["model"], _ = json.Marshal(modelID)
 				body, _ = json.Marshal(payload)
 			}
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))
+			if up.config.Protocol == "responses" {
+				g.serveResponses(w, r, up, payload, len(body))
+				return
+			}
 			r.Header = providerHeaders(r.Header, up.key)
 			up.handler.ServeHTTP(w, r)
 			return
@@ -205,16 +248,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "use the native Codex route for OpenAI models")
 			return
 		}
+		if !hasPrefix {
+			modelID = model
+		}
+		if modelID == "" {
+			writeError(w, 400, "native model is required")
+			return
+		}
+		changed, err := g.applyModelDaybreak(payload, modelID, nil, r.Header)
+		if err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
 		if hasPrefix {
-			if modelID == "" {
-				writeError(w, 400, "native model is required")
-				return
-			}
 			payload["model"], _ = json.Marshal(modelID)
+		}
+		if changed || hasPrefix {
 			body, _ = json.Marshal(payload)
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			r.ContentLength = int64(len(body))
 		}
+		g.serveResponses(w, r, nil, payload, len(body))
+		return
 	}
 	g.native.ServeHTTP(w, r)
 }

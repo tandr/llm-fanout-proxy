@@ -24,12 +24,20 @@ func run() error {
 	path := flag.String("config", "", "YAML configuration file")
 	listen := flag.String("listen", "", "override the loopback listen address")
 	externalOnly := flag.Bool("external-only", false, "serve only configured external providers")
+	nativeOnly := flag.Bool("native-only", false, "serve only the ChatGPT backend using the caller's own credentials")
 	check := flag.Bool("check", false, "validate configuration and required environment variables, then exit")
 	flag.Parse()
 	if *path == "" {
 		return fmt.Errorf("-config is required")
 	}
-	cfg, err := gateway.Load(*path)
+	if *nativeOnly && *externalOnly {
+		return fmt.Errorf("-native-only and -external-only cannot be combined")
+	}
+	load := gateway.Load
+	if *nativeOnly {
+		load = gateway.LoadNative
+	}
+	cfg, err := load(*path)
 	if err != nil {
 		return err
 	}

@@ -129,7 +129,7 @@ func (s *websocketSession) run(h *handler, request obj) {
 }
 
 // ServeWebSocket translates one connection using the same history and conversion as HTTP.
-func (h *handler) ServeWebSocket(ctx context.Context, conn *websocket.Conn, first []byte) {
+func (h *handler) ServeWebSocket(ctx context.Context, conn *websocket.Conn, first []byte, onCreate func(generateFalse bool)) {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &websocketSession{conn: conn, ctx: ctx}
 	requests := make(chan obj, 1)
@@ -144,6 +144,7 @@ func (h *handler) ServeWebSocket(ctx context.Context, conn *websocket.Conn, firs
 				if ctx.Err() != nil {
 					return
 				}
+				onCreate(request["generate"] == false)
 				s.run(h, request)
 			}
 		}
