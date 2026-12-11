@@ -114,7 +114,7 @@ providers:
 		t.Fatal("managed residency reached the default route", w.Code)
 	}
 	if w := request(t, g, http.MethodGet, codexPath+"/models", ""); w.Code != 200 ||
-		!strings.Contains(w.Body.String(), "gpt-test") || strings.Contains(w.Body.String(), "available_access_programs") ||
+		!strings.Contains(w.Body.String(), "gpt-test") || !strings.Contains(w.Body.String(), `"available_access_programs":{"cyber":["daybreak_red"]}`) ||
 		w.Header().Get("X-OpenAI-Entitlement") != "test" {
 		t.Fatal(w.Code, w.Body)
 	}

@@ -52,10 +52,16 @@ func TestDaybreakHTTPAndCatalog(t *testing.T) {
 	if catalog.Code != http.StatusOK || json.Unmarshal(catalog.Body.Bytes(), &parsed) != nil || len(parsed.Models) != 7 {
 		t.Fatalf("catalog %d %s", catalog.Code, catalog.Body)
 	}
+	wantPrograms := map[string]string{
+		`"red"`:         `{"cyber":["standard","daybreak_red"]}`,
+		`"blue"`:        `{"cyber":["daybreak_red","daybreak_blue"]}`,
+		`"unavailable"`: `{"cyber":["standard"]}`,
+		`"untouched"`:   `{"cyber":["standard","daybreak_blue"]}`,
+	}
 	for _, model := range parsed.Models {
-		_, present := model["available_access_programs"]
-		if present != (string(model["slug"]) == `"untouched"`) {
-			t.Errorf("unexpected access selection advertisement: %s", model)
+		slug := string(model["slug"])
+		if got, want := string(model["available_access_programs"]), wantPrograms[slug]; got != want {
+			t.Errorf("model %s access programs = %q, want %q", slug, got, want)
 		}
 	}
 

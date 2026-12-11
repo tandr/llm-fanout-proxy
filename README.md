@@ -143,9 +143,10 @@ when the client omits an access program. The proxy prefers the upstream model's
 advertised Daybreak program and requests Blue when discovery has no program
 metadata. The upstream still enforces entitlement. A rule with `daybreak: false`
 leaves omitted programs alone and rejects explicit Daybreak requests. Explicit
-Standard requests pass through either rule. The proxy omits access-program
-metadata on controlled models so the Codex TUI and helpers defer their default
-selection to the proxy.
+Standard requests pass through either rule. The native catalog preserves upstream
+access-program metadata for models with `daybreak: true` so the Codex TUI can
+display available programs. It omits this metadata for models with
+`daybreak: false`.
 
 ```yaml
 native:

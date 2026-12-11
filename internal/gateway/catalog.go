@@ -72,10 +72,12 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 			seen[slug] = true
 			if programs, present := m["available_access_programs"]; present {
 				if override := modelOverride(g.config.Native.ModelOverrides, slug); override != nil && override.Daybreak != nil {
-					captureDaybreakProgram(programs, override, slug, nativePrograms)
-					// Omit metadata so Codex's TUI and helpers leave default selection to the gateway.
-					delete(m, "available_access_programs")
-					rows[i], _ = json.Marshal(m)
+					if *override.Daybreak {
+						captureDaybreakProgram(programs, override, slug, nativePrograms)
+					} else {
+						delete(m, "available_access_programs")
+						rows[i], _ = json.Marshal(m)
+					}
 				}
 			}
 		}
