@@ -36,10 +36,11 @@ func (g *Gateway) websocketRoute(data []byte, headers http.Header) (wsRoute, []b
 	prefix, modelID, hasPrefix := strings.Cut(model, "/")
 	route := wsRoute{native: true}
 	if hasPrefix && prefix != "chatgpt" {
-		route = wsRoute{up: g.providers[prefix]}
-		if route.up == nil || modelID == "" {
-			return wsRoute{}, nil, nil, errors.New("unknown provider model prefix")
+		up, err := g.routeProvider(prefix, modelID)
+		if err != nil {
+			return wsRoute{}, nil, nil, err
 		}
+		route = wsRoute{up: up}
 	} else if g.config.ExternalOnly {
 		return wsRoute{}, nil, nil, errors.New("use the native Codex route for OpenAI models")
 	}
@@ -144,7 +145,8 @@ func (g *Gateway) serveWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	route, first, payload, err := g.websocketRoute(first, r.Header)
 	if err != nil {
-		wsError(r.Context(), conn, 400, "invalid_request", err.Error())
+		status, code := routeError(err)
+		wsError(r.Context(), conn, status, code, err.Error())
 		return
 	}
 	if route.up != nil && route.up.websocket != nil {
@@ -367,7 +369,8 @@ func (g *Gateway) relayWebSocket(r *http.Request, downstream, up *websocket.Conn
 		if event.Type == "response.create" {
 			selected, rewritten, payload, err := g.websocketRoute(data, r.Header)
 			if err != nil {
-				wsError(ctx, downstream, 400, "invalid_request", err.Error())
+				status, code := routeError(err)
+				wsError(ctx, downstream, status, code, err.Error())
 				continue
 			}
 			if selected != route {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,9 +11,39 @@ import (
 	"time"
 )
 
+const externalCatalogTimeout = 2 * time.Second
+
+type providerModel struct {
+	ID                      string          `json:"id"`
+	AvailableAccessPrograms json.RawMessage `json:"available_access_programs"`
+}
+
+type providerCatalogResult struct {
+	models []providerModel
+	err    error
+}
+
 func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
+	externalCtx, cancelExternal := context.WithTimeout(ctx, externalCatalogTimeout)
+	defer cancelExternal()
+
+	// Give external catalogs a shared, shorter budget and start them alongside the native lookup.
+	results := make(map[string]<-chan providerCatalogResult, len(g.config.Providers))
+	for _, cfg := range g.config.Providers {
+		up := g.providers[cfg.Prefix]
+		if up.key == "" {
+			continue
+		}
+		result := make(chan providerCatalogResult, 1)
+		results[cfg.Prefix] = result
+		go func() {
+			models, err := g.fetchProviderCatalog(externalCtx, r, up)
+			result <- providerCatalogResult{models: models, err: err}
+		}()
+	}
+
 	catalog := map[string]json.RawMessage{}
 	rows := []json.RawMessage{}
 	var headers http.Header
@@ -92,54 +123,27 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 	if !g.config.ExternalOnly {
 		g.daybreakCatalog.remember(daybreakCaller(nil, r.Header), nativePrograms)
 	}
+	var firstExternalError error
+	var externalCatalogAvailable bool
 	for _, cfg := range g.config.Providers {
+		result := results[cfg.Prefix]
+		if result == nil {
+			continue
+		}
 		up := g.providers[cfg.Prefix]
-		u := *up.base
-		u.Path = strings.TrimRight(u.Path, "/") + "/models"
-		query := r.URL.Query()
-		query.Del("client_version")
-		u.RawQuery = query.Encode()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-		if err != nil {
-			writeError(w, 502, "invalid provider catalog URL")
-			return
+		discovered := waitForProviderCatalog(externalCtx, result)
+		if discovered.err != nil {
+			g.daybreakCatalog.remember(daybreakCaller(up, r.Header), nil)
+			if firstExternalError == nil {
+				firstExternalError = fmt.Errorf("provider %s %w", cfg.Prefix, discovered.err)
+			}
+			continue
 		}
-		req.Header = providerHeaders(r.Header, up.key)
-		req.Header.Set("Accept-Encoding", "identity")
-		resp, err := g.client.Do(req)
-		if err != nil {
-			writeError(w, 502, fmt.Sprintf("provider %s catalog request failed", cfg.Prefix))
-			return
-		}
-		raw, readErr := readCatalog(resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != 200 {
-			writeError(w, 502, fmt.Sprintf("provider %s catalog returned HTTP %d", cfg.Prefix, resp.StatusCode))
-			return
-		}
-		if readErr != nil {
-			writeError(w, 502, fmt.Sprintf("provider %s %s", cfg.Prefix, readErr))
-			return
-		}
-		var discovered struct {
-			Data []struct {
-				ID                      string          `json:"id"`
-				AvailableAccessPrograms json.RawMessage `json:"available_access_programs"`
-			} `json:"data"`
-		}
-		if json.Unmarshal(raw, &discovered) != nil || discovered.Data == nil {
-			writeError(w, 502, fmt.Sprintf("provider %s model catalog is invalid", cfg.Prefix))
-			return
-		}
+		externalCatalogAvailable = true
 		programs := map[string][]string{}
 		chat := cfg.Protocol == "chat_completions"
-		for _, model := range discovered.Data {
-			id := model.ID
-			if id == "" {
-				writeError(w, 502, fmt.Sprintf("provider %s catalog contains empty model ID", cfg.Prefix))
-				return
-			}
-			id = cfg.Prefix + "/" + id
+		for _, model := range discovered.models {
+			id := cfg.Prefix + "/" + model.ID
 			if seen[id] {
 				continue
 			}
@@ -162,6 +166,10 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 		}
 		g.daybreakCatalog.remember(daybreakCaller(up, r.Header), programs)
 	}
+	if g.config.ExternalOnly && !externalCatalogAvailable && firstExternalError != nil {
+		writeError(w, http.StatusBadGateway, firstExternalError.Error())
+		return
+	}
 	catalog["models"], _ = json.Marshal(rows)
 	body, _ := json.Marshal(catalog)
 	copyHeaders(w.Header(), headers)
@@ -172,6 +180,62 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
 }
+func (g *Gateway) fetchProviderCatalog(ctx context.Context, r *http.Request, up *upstream) ([]providerModel, error) {
+	u := *up.base
+	u.Path = strings.TrimRight(u.Path, "/") + "/models"
+	query := r.URL.Query()
+	query.Del("client_version")
+	u.RawQuery = query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, errors.New("catalog URL is invalid")
+	}
+	req.Header = providerHeaders(r.Header, up.key)
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := g.client.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("catalog lookup timed out")
+		}
+		return nil, errors.New("catalog request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("catalog returned HTTP %d", resp.StatusCode)
+	}
+	raw, err := readCatalog(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Data []providerModel `json:"data"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Data == nil {
+		return nil, errors.New("model catalog is invalid")
+	}
+	for _, model := range body.Data {
+		if model.ID == "" {
+			return nil, errors.New("catalog contains empty model ID")
+		}
+	}
+	return body.Data, nil
+}
+
+func waitForProviderCatalog(ctx context.Context, done <-chan providerCatalogResult) providerCatalogResult {
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		// A completed catalog stays usable after another provider spent the budget.
+		select {
+		case result := <-done:
+			return result
+		default:
+			return providerCatalogResult{err: errors.New("catalog lookup timed out")}
+		}
+	}
+}
+
 func readCatalog(r io.Reader) ([]byte, error) {
 	b, err := io.ReadAll(io.LimitReader(r, catalogLimit+1))
 	if err != nil {
