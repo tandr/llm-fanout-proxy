@@ -12,8 +12,8 @@ With Go 1.24 or newer:
 cp examples/fanout.yaml fanout.yaml
 export FANOUT_API_KEY='replace-with-a-local-gateway-key'
 export LITHOS_API_KEY='replace-with-your-provider-key'
-go run ./cmd/fanout -config fanout.yaml -check
-go run ./cmd/fanout -config fanout.yaml
+go run ./cmd/cx-fanout-proxy -config fanout.yaml -check
+go run ./cmd/cx-fanout-proxy -config fanout.yaml
 ```
 
 The example listens on `127.0.0.1:8765` and uses Lithos as its external provider.
@@ -105,7 +105,7 @@ codex -c 'model_provider="fanout"'
 
 ### With codexx
 
-Build the binary with `go build -o ~/.local/bin/llm-fanout-proxy ./cmd/fanout`
+Build the binary with `go build -o ~/.local/bin/cx-fanout-proxy ./cmd/cx-fanout-proxy`
 and put the YAML at `~/.config/fanout.yaml`. Keep `api_key_env: FANOUT_API_KEY`
 in the YAML. The launcher generates that key and reads provider exports from
 `~/.config/fanout.env` if present. Use mode `0600` for that file.
@@ -115,7 +115,7 @@ run `codexx --fanout app-server daemon restart` and start a new session.
 
 ### Native OpenAI only
 
-`llm-fanout-proxy -native-only -config openai-fanout.yaml` accepts native
+`cx-fanout-proxy -native-only -config openai-fanout.yaml` accepts native
 Codex requests on loopback and connects to `https://chatgpt.com/backend-api/codex`.
 Each request supplies its own ChatGPT authorization and account ID. The
 gateway uses no configured provider credentials and serves only native models.
@@ -178,5 +178,5 @@ cache counters.
 ```sh
 go test ./internal/...
 go vet ./...
-go build ./cmd/fanout
+go build ./cmd/cx-fanout-proxy
 ```
