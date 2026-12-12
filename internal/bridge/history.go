@@ -262,7 +262,7 @@ func (h *handler) prepare(request obj) (*convertedRequest, error) {
 	}
 	delete(resolved, "previous_response_id")
 	resolved["input"] = input
-	converted, err := convertRequest(resolved, h.config.ModelPrefix)
+	converted, err := convertRequest(resolved, h.config)
 	if err != nil {
 		return nil, invalid(err.Error())
 	}

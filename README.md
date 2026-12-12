@@ -138,15 +138,26 @@ The proxy merges the native and external model catalogs on demand. For external
 models, `model_overrides` can set context windows or reasoning levels. Patterns
 match upstream model IDs, and the first match wins.
 
-For native or Responses providers, a rule with `daybreak: true` selects Daybreak
-when the client omits an access program. The proxy prefers the upstream model's
-advertised Daybreak program and requests Blue when discovery has no program
-metadata. The upstream still enforces entitlement. A rule with `daybreak: false`
-leaves omitted programs alone and rejects explicit Daybreak requests. Explicit
-Standard requests pass through either rule. The native catalog preserves upstream
-access-program metadata for models with `daybreak: true` so the Codex TUI can
-display available programs. It omits this metadata for models with
-`daybreak: false`.
+Use `daybreak: true` to select an advertised Daybreak program when the client
+omits `access_programs`. The proxy prefers Blue over Red. Explicit Blue or Red
+selections require an exact advertisement by the selected model.
+`daybreak: false` disables both automatic and explicit Daybreak selections.
+Native and Responses routes also honor advertised explicit Daybreak selections
+when the matching rule omits `daybreak`.
+
+Use `daybreak: force` when the endpoint supports Daybreak but may omit it from
+its model catalog. This mode still prefers advertised Blue over Red and falls
+back to Blue when neither is advertised. It forwards an explicit Blue, Red, or
+Standard selection even without matching metadata. The proxy leaves the
+advertised capabilities as reported by the provider.
+
+On Chat Completions routes, `daybreak: true` or `daybreak: force` confirms
+that the endpoint accepts `access_programs.cyber`. With `true`, the proxy
+uses the provider's `/models` response to check each selection, including
+explicit Standard. The merged model catalog exposes advertised Cyber programs
+for these opted-in Chat Completions models. Without opt-in or when a requested
+Daybreak variant is unavailable, the adapter sends the request without the
+Daybreak selection. Native and Responses routes preserve explicit Standard.
 
 ```yaml
 native:
@@ -155,6 +166,14 @@ native:
       daybreak: true
     - pattern: "*"
       daybreak: false
+providers:
+  - prefix: vendor
+    base_url: https://provider.example/v1
+    api_key_env: PROVIDER_API_KEY
+    protocol: chat_completions
+    model_overrides:
+      - pattern: your-daybreak-model-id
+        daybreak: force
 ```
 
 ## Chat Completions limits

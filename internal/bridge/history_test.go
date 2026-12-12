@@ -326,7 +326,7 @@ func TestAgentMessageDuringParallelTools(t *testing.T) {
 				obj{"role": "user", "content": "user steering"},
 				obj{"type": "custom_tool_call_output", "call_id": "b", "output": "second result"},
 			}
-			converted, err := convertRequest(request(input), "lithos")
+			converted, err := convertRequest(request(input), Config{ModelPrefix: "lithos"})
 			if err != nil {
 				t.Fatal(err)
 			}

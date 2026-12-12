@@ -77,7 +77,16 @@ func New(cfg Config) (*Gateway, error) {
 		u, _ := parseBase(p.BaseURL)
 		up := &upstream{config: p, key: pk, base: u}
 		if p.Protocol == "chat_completions" {
-			h, err := bridge.New(bridge.Config{BaseURL: p.BaseURL, APIKey: pk, ModelPrefix: p.Prefix, History: g.history}, client)
+			h, err := bridge.New(bridge.Config{
+				BaseURL: p.BaseURL, APIKey: pk, ModelPrefix: p.Prefix, History: g.history,
+				SelectCyberProgram: func(model, requested string) string {
+					policy := modelDaybreakPolicy(up.config.ModelOverrides, model)
+					if !policy.enabled() {
+						return ""
+					}
+					return g.daybreakCatalog.selectCyberProgram(daybreakCaller(up, nil), model, requested, policy)
+				},
+			}, client)
 			if err != nil {
 				return nil, fmt.Errorf("provider %s: %w", p.Prefix, err)
 			}
@@ -230,16 +239,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if up.config.Protocol == "responses" {
-				if _, err := g.applyModelDaybreak(payload, modelID, up, r.Header); err != nil {
-					writeError(w, 400, err.Error())
-					return
-				}
+				g.applyModelDaybreak(payload, modelID, up, r.Header)
 				payload["model"], _ = json.Marshal(modelID)
 				body, _ = json.Marshal(payload)
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			r.ContentLength = int64(len(body))
-			if up.config.Protocol == "responses" {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				r.ContentLength = int64(len(body))
 				g.serveResponses(w, r, up, payload, len(body))
 				return
 			}
@@ -258,11 +262,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "native model is required")
 			return
 		}
-		changed, err := g.applyModelDaybreak(payload, modelID, nil, r.Header)
-		if err != nil {
-			writeError(w, 400, err.Error())
-			return
-		}
+		changed := g.applyModelDaybreak(payload, modelID, nil, r.Header)
 		if hasPrefix {
 			payload["model"], _ = json.Marshal(modelID)
 		}

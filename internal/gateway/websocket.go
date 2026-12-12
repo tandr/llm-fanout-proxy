@@ -49,15 +49,14 @@ func (g *Gateway) websocketRoute(data []byte, headers http.Header) (wsRoute, []b
 	if modelID == "" {
 		return wsRoute{}, nil, nil, errors.New("native model is required")
 	}
-	changed, err := g.applyModelDaybreak(payload, modelID, route.up, headers)
-	if err != nil {
-		return wsRoute{}, nil, nil, err
+	if !route.native && route.up.config.Protocol == "chat_completions" {
+		return route, data, payload, nil
 	}
-	stripPrefix := hasPrefix && (route.native || route.up.config.Protocol == "responses")
-	if stripPrefix {
+	changed := g.applyModelDaybreak(payload, modelID, route.up, headers)
+	if hasPrefix {
 		payload["model"], _ = json.Marshal(modelID)
 	}
-	if changed || stripPrefix {
+	if changed || hasPrefix {
 		data, _ = json.Marshal(payload)
 	}
 	return route, data, payload, nil

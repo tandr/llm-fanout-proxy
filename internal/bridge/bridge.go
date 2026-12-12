@@ -18,6 +18,7 @@ const maxRecord = 16 << 20
 type Config struct {
 	BaseURL, APIKey, ModelPrefix string
 	History                      *History
+	SelectCyberProgram           func(model, requested string) string
 }
 type handler struct {
 	config   Config

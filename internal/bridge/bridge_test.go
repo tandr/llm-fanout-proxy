@@ -144,7 +144,7 @@ func TestNamespaceCollisionAndCustomRoundTrip(t *testing.T) {
 	custom := obj{"type": "custom", "name": "exec", "description": "Run code", "format": obj{"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}}
 	r := request("hi")
 	r["tools"] = []any{function("ns__exec"), obj{"type": "namespace", "name": "ns", "tools": []any{function("exec"), custom}}}
-	c, err := convertRequest(r, "lithos")
+	c, err := convertRequest(r, Config{ModelPrefix: "lithos"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestNamespaceCollisionAndCustomRoundTrip(t *testing.T) {
 		t.Fatal(item)
 	}
 	r["input"] = []any{obj{"role": "user", "content": "hi"}, item, obj{"type": "custom_tool_call_output", "call_id": "custom-1", "output": "1"}}
-	next, err := convertRequest(r, "lithos")
+	next, err := convertRequest(r, Config{ModelPrefix: "lithos"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestNamespaceCollisionAndCustomRoundTrip(t *testing.T) {
 	}
 	// Tool history remains translatable when its declaration has been removed.
 	delete(r, "tools")
-	if _, err := convertRequest(r, "lithos"); err != nil {
+	if _, err := convertRequest(r, Config{ModelPrefix: "lithos"}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -191,7 +191,7 @@ func TestImagesAndParallelToolOutputs(t *testing.T) {
 		obj{"type": "function_call_output", "call_id": "a1", "output": []any{obj{"type": "input_text", "text": "screenshot"}, obj{"type": "input_image", "image_url": "https://example.test/a.png"}}},
 		obj{"type": "function_call_output", "call_id": "b1", "output": "done"},
 	})
-	c, err := convertRequest(r, "lithos")
+	c, err := convertRequest(r, Config{ModelPrefix: "lithos"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -17,7 +17,7 @@ type convertedRequest struct {
 	save    func(obj)
 }
 
-func convertRequest(r obj, prefix string) (*convertedRequest, error) {
+func convertRequest(r obj, config Config) (*convertedRequest, error) {
 	allowed := strings.Fields("model input instructions tools tool_choice parallel_tool_calls reasoning stream store include metadata client_metadata prompt_cache_key prompt_cache_options stream_options text max_output_tokens temperature top_p service_tier user safety_identifier previous_response_id truncation background access_programs")
 	known := map[string]bool{}
 	for _, key := range allowed {
@@ -28,10 +28,8 @@ func convertRequest(r obj, prefix string) (*convertedRequest, error) {
 			return nil, fmt.Errorf("unsupported Responses field %q", key)
 		}
 	}
-	for _, key := range []string{"previous_response_id", "access_programs"} {
-		if r[key] != nil {
-			return nil, fmt.Errorf("%s is unsupported by the stateless chat adapter", key)
-		}
+	if r["previous_response_id"] != nil {
+		return nil, fmt.Errorf("previous_response_id is unsupported by the stateless chat adapter")
 	}
 	if v, ok := r["store"]; ok && v != nil && v != false {
 		return nil, fmt.Errorf("store:true persistence is unsupported by the chat adapter")
@@ -47,8 +45,8 @@ func convertRequest(r obj, prefix string) (*convertedRequest, error) {
 		return nil, fmt.Errorf("model is required")
 	}
 	upstreamModel := model
-	if prefix != "" {
-		p := prefix + "/"
+	if config.ModelPrefix != "" {
+		p := config.ModelPrefix + "/"
 		if !strings.HasPrefix(model, p) {
 			return nil, fmt.Errorf("model does not match configured prefix")
 		}
@@ -91,6 +89,9 @@ func convertRequest(r obj, prefix string) (*convertedRequest, error) {
 		}
 	}
 	chat := obj{"model": upstreamModel, "messages": messages, "stream": stream}
+	if err := setCyberProgram(r, chat, upstreamModel, config.SelectCyberProgram); err != nil {
+		return nil, err
+	}
 	if len(tools.declarations) > 0 {
 		chat["tools"] = tools.declarations
 	}
@@ -165,6 +166,34 @@ func convertRequest(r obj, prefix string) (*convertedRequest, error) {
 		chat["stream_options"] = obj{"include_usage": true}
 	}
 	return &convertedRequest{chat: chat, model: model, stream: stream, tools: tools}, nil
+}
+
+func setCyberProgram(r, chat obj, model string, selectProgram func(model, requested string) string) error {
+	raw, present := r["access_programs"]
+	requested := ""
+	if present {
+		if raw == nil {
+			return nil
+		}
+		programs := object(raw)
+		requested = stringValue(programs["cyber"])
+		if len(programs) != 1 || requested == "" {
+			return fmt.Errorf("access_programs is unsupported by the stateless chat adapter")
+		}
+	}
+	if selectProgram != nil {
+		if selected := selectProgram(model, requested); selected != "" {
+			chat["access_programs"] = obj{"cyber": selected}
+			return nil
+		}
+		if strings.HasPrefix(requested, "daybreak_") {
+			return nil
+		}
+	}
+	if requested != "" {
+		return fmt.Errorf("access_programs is unsupported by the stateless chat adapter")
+	}
+	return nil
 }
 
 func convertInput(input []any, tools *toolSet) ([]any, error) {

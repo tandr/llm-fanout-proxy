@@ -60,7 +60,7 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 	seen := map[string]bool{}
 	var instructions json.RawMessage
 	var messages json.RawMessage
-	nativePrograms := map[string]string{}
+	nativePrograms := map[string][]string{}
 	for i, row := range rows {
 		var m map[string]json.RawMessage
 		if json.Unmarshal(row, &m) != nil {
@@ -71,13 +71,10 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 		if slug != "" {
 			seen[slug] = true
 			if programs, present := m["available_access_programs"]; present {
-				if override := modelOverride(g.config.Native.ModelOverrides, slug); override != nil && override.Daybreak != nil {
-					if *override.Daybreak {
-						captureDaybreakProgram(programs, override, slug, nativePrograms)
-					} else {
-						delete(m, "available_access_programs")
-						rows[i], _ = json.Marshal(m)
-					}
+				captureDaybreakProgram(programs, slug, nativePrograms, false)
+				if modelDaybreakPolicy(g.config.Native.ModelOverrides, slug) == daybreakDisabled {
+					delete(m, "available_access_programs")
+					rows[i], _ = json.Marshal(m)
 				}
 			}
 		}
@@ -92,7 +89,7 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if len(g.config.Native.ModelOverrides) > 0 && !g.config.ExternalOnly {
+	if !g.config.ExternalOnly {
 		g.daybreakCatalog.remember(daybreakCaller(nil, r.Header), nativePrograms)
 	}
 	for _, cfg := range g.config.Providers {
@@ -134,7 +131,8 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 502, fmt.Sprintf("provider %s model catalog is invalid", cfg.Prefix))
 			return
 		}
-		programs := map[string]string{}
+		programs := map[string][]string{}
+		chat := cfg.Protocol == "chat_completions"
 		for _, model := range discovered.Data {
 			id := model.ID
 			if id == "" {
@@ -146,10 +144,13 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seen[id] = true
-			if cfg.Protocol == "responses" && len(model.AvailableAccessPrograms) > 0 {
-				captureDaybreakProgram(model.AvailableAccessPrograms, modelOverride(cfg.ModelOverrides, model.ID), model.ID, programs)
-			}
 			row := catalogRow(id, cfg)
+			if !chat || modelDaybreakPolicy(cfg.ModelOverrides, model.ID).enabled() {
+				captureDaybreakProgram(model.AvailableAccessPrograms, model.ID, programs, chat)
+				if chat && len(programs[model.ID]) > 0 {
+					row["available_access_programs"] = map[string][]string{"cyber": programs[model.ID]}
+				}
+			}
 			if len(instructions) > 0 {
 				row["base_instructions"] = instructions
 			}
@@ -159,9 +160,7 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 			encoded, _ := json.Marshal(row)
 			rows = append(rows, encoded)
 		}
-		if cfg.Protocol == "responses" && len(cfg.ModelOverrides) > 0 {
-			g.daybreakCatalog.remember(daybreakCaller(up, r.Header), programs)
-		}
+		g.daybreakCatalog.remember(daybreakCaller(up, r.Header), programs)
 	}
 	catalog["models"], _ = json.Marshal(rows)
 	body, _ := json.Marshal(catalog)

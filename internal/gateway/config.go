@@ -40,8 +40,36 @@ type ModelOverride struct {
 	Pattern         string            `yaml:"pattern"`
 	ContextWindow   int               `yaml:"context_window,omitempty"`
 	ReasoningLevels []string          `yaml:"reasoning_levels,omitempty"`
-	Daybreak        *bool             `yaml:"daybreak,omitempty"`
+	Daybreak        daybreakPolicy    `yaml:"daybreak,omitempty"`
 	CacheRewarm     CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
+}
+
+type daybreakPolicy string
+
+const (
+	daybreakEnabled  daybreakPolicy = "true"
+	daybreakDisabled daybreakPolicy = "false"
+	daybreakForce    daybreakPolicy = "force"
+)
+
+func (p *daybreakPolicy) UnmarshalYAML(node *yaml.Node) error {
+	if node.Tag == "!!str" && node.Value == string(daybreakForce) {
+		*p = daybreakForce
+		return nil
+	}
+	var enabled bool
+	if err := node.Decode(&enabled); err != nil {
+		return fmt.Errorf("daybreak must be true, false, or force")
+	}
+	*p = daybreakDisabled
+	if enabled {
+		*p = daybreakEnabled
+	}
+	return nil
+}
+
+func (p daybreakPolicy) enabled() bool {
+	return p == daybreakEnabled || p == daybreakForce
 }
 
 type CacheRewarmConfig struct {
@@ -178,9 +206,6 @@ func validateModelSettings(rewarm CacheRewarmConfig, overrides []ModelOverride, 
 	for _, m := range overrides {
 		if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
 			return fmt.Errorf("invalid model override")
-		}
-		if m.Daybreak != nil && *m.Daybreak && !responses {
-			return fmt.Errorf("daybreak requires a Responses upstream")
 		}
 		for _, level := range m.ReasoningLevels {
 			switch level {
