@@ -34,9 +34,23 @@ type Provider struct {
 	BaseURL        string            `yaml:"base_url"`
 	APIKeyEnv      string            `yaml:"api_key_env"`
 	Protocol       string            `yaml:"protocol"`
+	Models         modelIDs          `yaml:"models,omitempty"`
 	CacheRewarm    CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
 	ModelOverrides []ModelOverride   `yaml:"model_overrides,omitempty"`
 }
+type modelIDs []string
+
+func (ids *modelIDs) UnmarshalYAML(node *yaml.Node) error {
+	if err := node.Decode((*[]string)(ids)); err != nil {
+		return err
+	}
+	// The YAML decoder drops null sequence entries when decoding string slices.
+	if len(*ids) != len(node.Content) {
+		return fmt.Errorf("models must contain nonempty IDs")
+	}
+	return nil
+}
+
 type ModelOverride struct {
 	Pattern         string            `yaml:"pattern"`
 	ContextWindow   int               `yaml:"context_window,omitempty"`
@@ -193,6 +207,16 @@ func (c *Config) Validate() error {
 		case "responses", "chat_completions":
 		default:
 			return fmt.Errorf("provider %s has unsupported protocol %q", p.Prefix, p.Protocol)
+		}
+		seenModels := make(map[string]bool, len(p.Models))
+		for _, id := range p.Models {
+			if id == "" || strings.IndexFunc(id, unicode.IsSpace) >= 0 {
+				return fmt.Errorf("provider %s model ID %q must be nonempty and contain no whitespace", p.Prefix, id)
+			}
+			if seenModels[id] {
+				return fmt.Errorf("provider %s has duplicate model ID %q", p.Prefix, id)
+			}
+			seenModels[id] = true
 		}
 		if err := validateModelSettings(p.CacheRewarm, p.ModelOverrides, p.Protocol == "responses"); err != nil {
 			return fmt.Errorf("provider %s: %w", p.Prefix, err)

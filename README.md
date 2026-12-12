@@ -160,6 +160,11 @@ selection, the gateway returns an error with the first failed provider's name.
 For external models, `model_overrides` can set context windows or reasoning
 levels. Patterns match upstream model IDs, and the first match wins.
 
+For a provider without a model catalog endpoint, set `models: [us.zai.glm-5.3]`
+in its provider entry. A nonempty list supplies the catalog using raw upstream
+IDs, with the usual provider prefix and model overrides applied. An empty or
+omitted list uses upstream discovery.
+
 Use `daybreak: true` to select an advertised Daybreak program when the client
 omits `access_programs`. The proxy prefers Blue over Red. Explicit Blue or Red
 selections require an exact advertisement by the selected model.

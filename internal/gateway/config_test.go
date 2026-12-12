@@ -21,6 +21,7 @@ providers:
     base_url: https://example.test/v1
     api_key_env: PROVIDER_KEY
     protocol: chat_completions
+    models: [namespace/model]
     model_overrides:
       - pattern: deepseek-ai/DeepSeek-V4.1-Flash*
         daybreak: true
@@ -41,6 +42,9 @@ providers:
 	if cfg.Listen != "127.0.0.1:8765" || cfg.Native.BaseURL != "https://chatgpt.com/backend-api/codex" || cfg.Providers[0].ModelOverrides[0].ContextWindow != 1048576 {
 		t.Fatalf("decoded %+v", cfg)
 	}
+	if models := cfg.Providers[0].Models; len(models) != 1 || models[0] != "namespace/model" {
+		t.Fatalf("decoded models %v", models)
+	}
 	for index, want := range []daybreakPolicy{daybreakEnabled, daybreakDisabled} {
 		configured := cfg.Native.ModelOverrides[index].Daybreak
 		if configured != want {
@@ -59,6 +63,10 @@ providers:
 		"api_key_env: KEY\n---\n",
 		"api_key_env: BAD-ENV-NAME\n",
 		"api_key_env: KEY\nproviders:\n  - prefix: vendor\n    base_url: https://example.test\n    api_key_env: BAD-NAME\n    protocol: responses\n",
+		strings.Replace(text, "models: [namespace/model]", "models: ['']", 1),
+		strings.Replace(text, "models: [namespace/model]", "models: ['two words']", 1),
+		strings.Replace(text, "models: [namespace/model]", "models: [model, model]", 1),
+		strings.Replace(text, "models: [namespace/model]", "models: [null]", 1),
 		strings.Replace(text, "daybreak: force", "daybreak: auto", 1),
 		strings.Replace(text, "daybreak: force", "daybreak: 1", 1),
 		strings.Replace(text, "daybreak: force", "daybreak: [true]", 1),

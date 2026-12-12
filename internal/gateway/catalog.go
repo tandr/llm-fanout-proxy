@@ -38,6 +38,14 @@ func (g *Gateway) catalog(w http.ResponseWriter, r *http.Request) {
 		}
 		result := make(chan providerCatalogResult, 1)
 		results[cfg.Prefix] = result
+		if len(cfg.Models) != 0 {
+			models := make([]providerModel, len(cfg.Models))
+			for i, id := range cfg.Models {
+				models[i] = providerModel{ID: id}
+			}
+			result <- providerCatalogResult{models: models}
+			continue
+		}
 		go func() {
 			models, err := g.fetchProviderCatalog(externalCtx, r, up)
 			result <- providerCatalogResult{models: models, err: err}
