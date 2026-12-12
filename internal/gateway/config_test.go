@@ -23,8 +23,13 @@ providers:
     protocol: chat_completions
     model_overrides:
       - pattern: deepseek-ai/DeepSeek-V4.1-Flash*
+        daybreak: true
         context_window: 1048576
         reasoning_levels: [none, low, medium, high, xhigh, max]
+      - pattern: your-compatible-model
+        daybreak: force
+      - pattern: another-model
+        daybreak: yes
 `
 	if err := os.WriteFile(file, []byte(text), 0600); err != nil {
 		t.Fatal(err)
@@ -36,10 +41,15 @@ providers:
 	if cfg.Listen != "127.0.0.1:8765" || cfg.Native.BaseURL != "https://chatgpt.com/backend-api/codex" || cfg.Providers[0].ModelOverrides[0].ContextWindow != 1048576 {
 		t.Fatalf("decoded %+v", cfg)
 	}
-	for index, want := range []bool{true, false} {
+	for index, want := range []daybreakPolicy{daybreakEnabled, daybreakDisabled} {
 		configured := cfg.Native.ModelOverrides[index].Daybreak
-		if configured == nil || *configured != want {
+		if configured != want {
 			t.Fatalf("rule %d lost Daybreak setting", index)
+		}
+	}
+	for index, want := range []daybreakPolicy{daybreakEnabled, daybreakForce, daybreakEnabled} {
+		if got := cfg.Providers[0].ModelOverrides[index].Daybreak; got != want {
+			t.Fatalf("provider rule %d daybreak = %q, want %q", index, got, want)
 		}
 	}
 	for _, text := range []string{
@@ -49,7 +59,9 @@ providers:
 		"api_key_env: KEY\n---\n",
 		"api_key_env: BAD-ENV-NAME\n",
 		"api_key_env: KEY\nproviders:\n  - prefix: vendor\n    base_url: https://example.test\n    api_key_env: BAD-NAME\n    protocol: responses\n",
-		strings.Replace(text, "context_window: 1048576", "daybreak: true", 1),
+		strings.Replace(text, "daybreak: force", "daybreak: auto", 1),
+		strings.Replace(text, "daybreak: force", "daybreak: 1", 1),
+		strings.Replace(text, "daybreak: force", "daybreak: [true]", 1),
 		"api_key_env: KEY\n" + strings.Repeat(" ", 1<<20) + "invalid: trailing\n",
 	} {
 		if err := os.WriteFile(file, []byte(text), 0600); err != nil {

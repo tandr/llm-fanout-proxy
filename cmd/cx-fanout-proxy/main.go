@@ -14,9 +14,14 @@ import (
 	"llm-fanout-proxy/internal/gateway"
 )
 
+type usageError struct{ error }
+
 func main() {
 	if err := run(); err != nil {
 		log.Print(err)
+		if _, invalid := err.(usageError); invalid {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
@@ -25,10 +30,18 @@ func run() error {
 	listen := flag.String("listen", "", "override the loopback listen address")
 	externalOnly := flag.Bool("external-only", false, "serve only configured external providers")
 	nativeOnly := flag.Bool("native-only", false, "serve only the ChatGPT backend using the caller's own credentials")
+	var providers *string
+	flag.Func("providers", "serve only the comma-separated provider names (use openai for native ChatGPT)", func(value string) error {
+		providers = &value
+		return nil
+	})
 	check := flag.Bool("check", false, "validate configuration and required environment variables, then exit")
 	flag.Parse()
 	if *path == "" {
 		return fmt.Errorf("-config is required")
+	}
+	if providers != nil && (*nativeOnly || *externalOnly) {
+		return usageError{fmt.Errorf("-providers cannot be combined with -native-only or -external-only")}
 	}
 	if *nativeOnly && *externalOnly {
 		return fmt.Errorf("-native-only and -external-only cannot be combined")
@@ -45,12 +58,20 @@ func run() error {
 		cfg.Listen = *listen
 	}
 	cfg.ExternalOnly = *externalOnly
+	if providers != nil {
+		if err := cfg.SelectProviders(*providers); err != nil {
+			return usageError{err}
+		}
+	}
 	handler, err := gateway.New(cfg)
 	if err != nil {
 		return err
 	}
 	defer handler.Close()
 	if *check {
+		if err := handler.CheckProviderKeys(); err != nil {
+			return err
+		}
 		fmt.Println("configuration valid")
 		return nil
 	}

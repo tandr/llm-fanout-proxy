@@ -192,10 +192,10 @@ func TestCacheRewarmNativeWebSocket(t *testing.T) {
 			_ = wsWrite(r.Context(), conn, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"%d","output":[],"usage":{"output_tokens":%d}}}`, n, outputTokens)))
 		}
 	}, nil, "")
-	daybreak := true
 	g.config.Native.ModelOverrides = []ModelOverride{{
-		Pattern: "native-model", Daybreak: &daybreak, CacheRewarm: rewarmConfig(10*time.Millisecond, 1),
+		Pattern: "native-model", Daybreak: daybreakEnabled, CacheRewarm: rewarmConfig(10*time.Millisecond, 1),
 	}}
+	g.daybreakCatalog.remember(daybreakCaller(nil, http.Header{"Authorization": {"Bearer native-secret"}, "Chatgpt-Account-Id": {"account"}, "Cookie": {"private-cookie"}}), map[string][]string{"native-model": {daybreakBlue}})
 	c := openWS(t, g)
 	newCreate := func(input, parent string) wsObject {
 		event := wsObject{"type": "response.create", "model": "chatgpt/native-model", "input": []any{wsObject{"type": "message", "role": "user", "content": input}},

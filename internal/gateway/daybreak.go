@@ -3,7 +3,6 @@ package gateway
 import (
 	"crypto/sha256"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,9 +12,10 @@ import (
 
 const daybreakBlue = "daybreak_blue"
 const daybreakRed = "daybreak_red"
+const standardCyberProgram = "standard"
 
 type daybreakCatalog struct {
-	models   map[string]string
+	models   map[string][]string
 	observed time.Time
 }
 
@@ -35,7 +35,7 @@ func daybreakCaller(up *upstream, headers http.Header) [sha256.Size]byte {
 	}, "\x00")))
 }
 
-func (c *daybreakCatalogCache) remember(caller [sha256.Size]byte, models map[string]string) {
+func (c *daybreakCatalogCache) remember(caller [sha256.Size]byte, models map[string][]string) {
 	c.Lock()
 	defer c.Unlock()
 	if len(models) == 0 {
@@ -59,18 +59,26 @@ func (c *daybreakCatalogCache) remember(caller [sha256.Size]byte, models map[str
 	c.byCaller[caller] = daybreakCatalog{models: models, observed: time.Now()}
 }
 
+func (c *daybreakCatalogCache) advertised(caller [sha256.Size]byte, model, program string) bool {
+	c.RLock()
+	defer c.RUnlock()
+	return slices.Contains(c.byCaller[caller].models[model], program)
+}
+
 func (c *daybreakCatalogCache) preferred(caller [sha256.Size]byte, model string) string {
 	c.RLock()
 	defer c.RUnlock()
-	if program, observed := c.byCaller[caller].models[model]; observed {
-		return program
+	for _, program := range []string{daybreakBlue, daybreakRed} {
+		if slices.Contains(c.byCaller[caller].models[model], program) {
+			return program
+		}
 	}
-	return daybreakBlue
+	return ""
 }
 
-func captureDaybreakProgram(raw json.RawMessage, override *ModelOverride, model string, programs map[string]string) {
+func captureDaybreakProgram(raw json.RawMessage, model string, programs map[string][]string, includeStandard bool) {
 	const maxModels = 512
-	if override == nil || override.Daybreak == nil || !*override.Daybreak || len(programs) >= maxModels {
+	if len(programs) >= maxModels {
 		return
 	}
 	var available struct {
@@ -79,44 +87,69 @@ func captureDaybreakProgram(raw json.RawMessage, override *ModelOverride, model 
 	if json.Unmarshal(raw, &available) != nil || available.Cyber == nil {
 		return
 	}
-	switch {
-	case slices.Contains(available.Cyber, daybreakBlue):
-		programs[model] = daybreakBlue
-	case slices.Contains(available.Cyber, daybreakRed):
-		programs[model] = daybreakRed
-	default:
-		programs[model] = ""
+	for _, program := range available.Cyber {
+		if program == daybreakBlue || program == daybreakRed || (includeStandard && program == standardCyberProgram) {
+			programs[model] = append(programs[model], program)
+		}
 	}
 }
 
-func (g *Gateway) applyModelDaybreak(payload map[string]json.RawMessage, model string, up *upstream, headers http.Header) (bool, error) {
+func modelDaybreakPolicy(overrides []ModelOverride, model string) daybreakPolicy {
+	if override := modelOverride(overrides, model); override != nil {
+		return override.Daybreak
+	}
+	return ""
+}
+
+func (c *daybreakCatalogCache) selectCyberProgram(caller [sha256.Size]byte, model, requested string, policy daybreakPolicy) string {
+	if requested != "" {
+		forced := policy == daybreakForce && (requested == daybreakBlue || requested == daybreakRed || requested == standardCyberProgram)
+		if policy != daybreakDisabled && (forced || c.advertised(caller, model, requested)) {
+			return requested
+		}
+		return ""
+	}
+	if policy.enabled() {
+		if program := c.preferred(caller, model); program != "" {
+			return program
+		}
+		if policy == daybreakForce {
+			return daybreakBlue
+		}
+	}
+	return ""
+}
+
+func (g *Gateway) applyModelDaybreak(payload map[string]json.RawMessage, model string, up *upstream, headers http.Header) bool {
 	overrides := g.config.Native.ModelOverrides
 	if up != nil {
-		if up.config.Protocol != "responses" {
-			return false, nil
-		}
 		overrides = up.config.ModelOverrides
 	}
-	override := modelOverride(overrides, model)
-	if override == nil || override.Daybreak == nil {
-		return false, nil
-	}
+	policy := modelDaybreakPolicy(overrides, model)
+	caller := daybreakCaller(up, headers)
 	if raw, present := payload["access_programs"]; present {
 		var selection struct {
 			Cyber string `json:"cyber"`
 		}
-		if !*override.Daybreak && json.Unmarshal(raw, &selection) == nil && strings.HasPrefix(selection.Cyber, "daybreak_") {
-			return false, fmt.Errorf("Daybreak is disabled for model %q", model)
+		if json.Unmarshal(raw, &selection) != nil || !strings.HasPrefix(selection.Cyber, "daybreak_") ||
+			g.daybreakCatalog.selectCyberProgram(caller, model, selection.Cyber, policy) != "" {
+			return false
 		}
-		return false, nil
+		var programs map[string]json.RawMessage
+		if json.Unmarshal(raw, &programs) == nil {
+			delete(programs, "cyber")
+			if len(programs) == 0 {
+				delete(payload, "access_programs")
+			} else {
+				payload["access_programs"], _ = json.Marshal(programs)
+			}
+		}
+		return true
 	}
-	if !*override.Daybreak {
-		return false, nil
-	}
-	program := g.daybreakCatalog.preferred(daybreakCaller(up, headers), model)
+	program := g.daybreakCatalog.selectCyberProgram(caller, model, "", policy)
 	if program == "" {
-		return false, fmt.Errorf("the upstream catalog does not advertise Daybreak for model %q", model)
+		return false
 	}
 	payload["access_programs"], _ = json.Marshal(map[string]string{"cyber": program})
-	return true, nil
+	return true
 }

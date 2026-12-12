@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -40,8 +41,36 @@ type ModelOverride struct {
 	Pattern         string            `yaml:"pattern"`
 	ContextWindow   int               `yaml:"context_window,omitempty"`
 	ReasoningLevels []string          `yaml:"reasoning_levels,omitempty"`
-	Daybreak        *bool             `yaml:"daybreak,omitempty"`
+	Daybreak        daybreakPolicy    `yaml:"daybreak,omitempty"`
 	CacheRewarm     CacheRewarmConfig `yaml:"cache_rewarm,omitempty"`
+}
+
+type daybreakPolicy string
+
+const (
+	daybreakEnabled  daybreakPolicy = "true"
+	daybreakDisabled daybreakPolicy = "false"
+	daybreakForce    daybreakPolicy = "force"
+)
+
+func (p *daybreakPolicy) UnmarshalYAML(node *yaml.Node) error {
+	if node.Tag == "!!str" && node.Value == string(daybreakForce) {
+		*p = daybreakForce
+		return nil
+	}
+	var enabled bool
+	if err := node.Decode(&enabled); err != nil {
+		return fmt.Errorf("daybreak must be true, false, or force")
+	}
+	*p = daybreakDisabled
+	if enabled {
+		*p = daybreakEnabled
+	}
+	return nil
+}
+
+func (p daybreakPolicy) enabled() bool {
+	return p == daybreakEnabled || p == daybreakForce
 }
 
 type CacheRewarmConfig struct {
@@ -88,6 +117,7 @@ func (c CacheRewarmConfig) validate(responses bool) error {
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 const nativeBaseURL = "https://chatgpt.com/backend-api/codex"
+const nativeProvider = "openai"
 
 func Load(path string) (Config, error) {
 	return load(path, Config{})
@@ -147,9 +177,9 @@ func (c *Config) Validate() error {
 	if err := validateModelSettings(c.Native.CacheRewarm, c.Native.ModelOverrides, true); err != nil {
 		return fmt.Errorf("native: %w", err)
 	}
-	seen := map[string]bool{"chatgpt": true}
+	seen := map[string]bool{nativeProvider: true, "chatgpt": true}
 	for _, p := range c.Providers {
-		if p.Prefix == "" || strings.ContainsAny(p.Prefix, "/ \\?#") || seen[p.Prefix] {
+		if !validProviderPrefix(p.Prefix) || seen[p.Prefix] {
 			return fmt.Errorf("invalid or duplicate provider prefix %q", p.Prefix)
 		}
 		seen[p.Prefix] = true
@@ -171,6 +201,49 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// SelectProviders restricts the gateway to a comma-separated list before upstreams are created.
+func (c *Config) SelectProviders(list string) error {
+	if c.NativeOnly || c.ExternalOnly {
+		return fmt.Errorf("provider selection cannot be combined with native-only or external-only")
+	}
+	prefixes := strings.Split(list, ",")
+	selected := make(map[string]bool, len(prefixes))
+	for _, prefix := range prefixes {
+		if !validProviderPrefix(prefix) {
+			return fmt.Errorf("invalid provider name %q in -providers", prefix)
+		}
+		if selected[prefix] {
+			return fmt.Errorf("duplicate provider %q in -providers", prefix)
+		}
+		selected[prefix] = true
+	}
+
+	includeNative := selected[nativeProvider]
+	delete(selected, nativeProvider)
+	providers := make([]Provider, 0, len(selected))
+	for _, provider := range c.Providers {
+		if selected[provider.Prefix] {
+			providers = append(providers, provider)
+			delete(selected, provider.Prefix)
+		}
+	}
+	for _, prefix := range prefixes {
+		if selected[prefix] {
+			return fmt.Errorf("unknown provider %q in -providers", prefix)
+		}
+	}
+
+	c.Providers = providers
+	c.ExternalOnly = !includeNative
+	return nil
+}
+
+func validProviderPrefix(prefix string) bool {
+	return prefix != "" && !strings.ContainsAny(prefix, ",/\\?#") && strings.IndexFunc(prefix, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) < 0
+}
+
 func validateModelSettings(rewarm CacheRewarmConfig, overrides []ModelOverride, responses bool) error {
 	if err := rewarm.validate(responses); err != nil {
 		return err
@@ -178,9 +251,6 @@ func validateModelSettings(rewarm CacheRewarmConfig, overrides []ModelOverride, 
 	for _, m := range overrides {
 		if _, err := path.Match(m.Pattern, ""); err != nil || m.Pattern == "" || m.ContextWindow < 0 {
 			return fmt.Errorf("invalid model override")
-		}
-		if m.Daybreak != nil && *m.Daybreak && !responses {
-			return fmt.Errorf("daybreak requires a Responses upstream")
 		}
 		for _, level := range m.ReasoningLevels {
 			switch level {

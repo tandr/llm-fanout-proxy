@@ -268,11 +268,17 @@ func TestCatalogMergeAndDiscovery(t *testing.T) {
 	}
 }
 func TestCatalogFailuresAndRedirects(t *testing.T) {
-	for _, body := range []string{"bad", `{"data":null}`, `{"data":[{"id":""}]}`} {
+	for _, body := range []string{"bad", `{"data":null}`, `{"data":[{"id":"partial"},{"id":""}]}`} {
 		t.Run(body, func(t *testing.T) {
-			g, _, _ := setup(t, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, `{"models":[]}`) }, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }, "responses")
-			if w := request(t, g, "GET", codexPath+"/models", ""); w.Code != 502 {
-				t.Fatal(w.Code)
+			g, _, _ := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-test"}]}`)
+			}, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) }, "responses")
+			if w := request(t, g, "GET", codexPath+"/models", ""); w.Code != 200 || w.Body.String() != `{"models":[{"slug":"gpt-test"}]}` {
+				t.Fatalf("mixed catalog %d %s", w.Code, w.Body)
+			}
+			g.config.ExternalOnly = true
+			if w := request(t, g, "GET", codexPath+"/models", ""); w.Code != 502 || !strings.Contains(w.Body.String(), "provider vendor") {
+				t.Fatalf("external-only catalog %d %s", w.Code, w.Body)
 			}
 		})
 	}

@@ -25,6 +25,8 @@ const codexPath = "/backend-api/codex"
 const requestLimit = 64 << 20
 const catalogLimit = 16 << 20
 
+var errProviderUnavailable = errors.New("provider credential is unavailable")
+
 type Gateway struct {
 	config          Config
 	key             string
@@ -69,7 +71,8 @@ func New(cfg Config) (*Gateway, error) {
 	for _, p := range cfg.Providers {
 		pk := os.Getenv(p.APIKeyEnv)
 		if strings.TrimSpace(pk) == "" {
-			return nil, fmt.Errorf("environment variable %s is empty", p.APIKeyEnv)
+			g.providers[p.Prefix] = &upstream{config: p}
+			continue
 		}
 		if subtle.ConstantTimeCompare([]byte(key), []byte(pk)) == 1 {
 			return nil, fmt.Errorf("provider %s key must differ from gateway key", p.Prefix)
@@ -77,7 +80,16 @@ func New(cfg Config) (*Gateway, error) {
 		u, _ := parseBase(p.BaseURL)
 		up := &upstream{config: p, key: pk, base: u}
 		if p.Protocol == "chat_completions" {
-			h, err := bridge.New(bridge.Config{BaseURL: p.BaseURL, APIKey: pk, ModelPrefix: p.Prefix, History: g.history}, client)
+			h, err := bridge.New(bridge.Config{
+				BaseURL: p.BaseURL, APIKey: pk, ModelPrefix: p.Prefix, History: g.history,
+				SelectCyberProgram: func(model, requested string) string {
+					policy := modelDaybreakPolicy(up.config.ModelOverrides, model)
+					if !policy.enabled() {
+						return ""
+					}
+					return g.daybreakCatalog.selectCyberProgram(daybreakCaller(up, nil), model, requested, policy)
+				},
+			}, client)
 			if err != nil {
 				return nil, fmt.Errorf("provider %s: %w", p.Prefix, err)
 			}
@@ -89,6 +101,34 @@ func New(cfg Config) (*Gateway, error) {
 		g.providers[p.Prefix] = up
 	}
 	return g, nil
+}
+
+// CheckProviderKeys also requires credentials for all selected external providers.
+func (g *Gateway) CheckProviderKeys() error {
+	for _, provider := range g.config.Providers {
+		if g.providers[provider.Prefix].key == "" {
+			return fmt.Errorf("environment variable %s is empty", provider.APIKeyEnv)
+		}
+	}
+	return nil
+}
+
+func (g *Gateway) routeProvider(prefix, model string) (*upstream, error) {
+	up := g.providers[prefix]
+	if up == nil || model == "" {
+		return nil, errors.New("unknown provider model prefix")
+	}
+	if up.key == "" {
+		return nil, fmt.Errorf("%w for %q", errProviderUnavailable, prefix)
+	}
+	return up, nil
+}
+
+func routeError(err error) (int, string) {
+	if errors.Is(err, errProviderUnavailable) {
+		return http.StatusServiceUnavailable, "provider_unavailable"
+	}
+	return http.StatusBadRequest, "invalid_request"
 }
 
 func proxy(base *url.URL, strip, key string, external bool, transport http.RoundTripper) *httputil.ReverseProxy {
@@ -209,6 +249,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	if r.URL.Path == codexPath+"/responses/compact" && r.Method == http.MethodPost {
+		var compact struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(body, &compact) == nil {
+			prefix, _, prefixed := strings.Cut(compact.Model, "/")
+			if prefixed && prefix != "chatgpt" {
+				writeError(w, http.StatusBadRequest, "external provider models do not support native compaction")
+				return
+			}
+		}
 		g.compactResponses(r, body)
 	}
 	if r.URL.Path == codexPath+"/responses" && r.Method == http.MethodPost {
@@ -224,22 +274,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		prefix, modelID, hasPrefix := strings.Cut(model, "/")
 		if hasPrefix && prefix != "chatgpt" {
-			up := g.providers[prefix]
-			if up == nil || modelID == "" {
-				writeError(w, 400, "unknown provider model prefix")
+			up, err := g.routeProvider(prefix, modelID)
+			if err != nil {
+				status, _ := routeError(err)
+				writeError(w, status, err.Error())
 				return
 			}
 			if up.config.Protocol == "responses" {
-				if _, err := g.applyModelDaybreak(payload, modelID, up, r.Header); err != nil {
-					writeError(w, 400, err.Error())
-					return
-				}
+				g.applyModelDaybreak(payload, modelID, up, r.Header)
 				payload["model"], _ = json.Marshal(modelID)
 				body, _ = json.Marshal(payload)
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			r.ContentLength = int64(len(body))
-			if up.config.Protocol == "responses" {
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				r.ContentLength = int64(len(body))
 				g.serveResponses(w, r, up, payload, len(body))
 				return
 			}
@@ -258,11 +304,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "native model is required")
 			return
 		}
-		changed, err := g.applyModelDaybreak(payload, modelID, nil, r.Header)
-		if err != nil {
-			writeError(w, 400, err.Error())
-			return
-		}
+		changed := g.applyModelDaybreak(payload, modelID, nil, r.Header)
 		if hasPrefix {
 			payload["model"], _ = json.Marshal(modelID)
 		}

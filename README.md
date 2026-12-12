@@ -12,8 +12,8 @@ With Go 1.24 or newer:
 cp examples/fanout.yaml fanout.yaml
 export FANOUT_API_KEY='replace-with-a-local-gateway-key'
 export LITHOS_API_KEY='replace-with-your-provider-key'
-go run ./cmd/cx-fanout-proxy -config fanout.yaml -check
-go run ./cmd/cx-fanout-proxy -config fanout.yaml
+go run ./cmd/cx-fanout-proxy --config fanout.yaml --check
+go run ./cmd/cx-fanout-proxy --config fanout.yaml
 ```
 
 The example listens on `127.0.0.1:8765` and uses Lithos as its external provider.
@@ -23,6 +23,22 @@ separate from the provider keys.
 
 Set the provider's `protocol` to `responses` for passthrough or
 `chat_completions` for translation.
+
+Omit `--providers` to serve native ChatGPT and every provider in the YAML.
+Use `--providers=openai,lithos` to serve only native ChatGPT and the configured
+`lithos` provider, or `--providers=lithos` to serve Lithos alone. Gateway mode
+requires the gateway key. If an external provider credential is missing at startup,
+its models are omitted and direct requests to it receive a 503.
+`--check` also requires credentials for every selected external provider.
+`openai` is the selection name for native ChatGPT. Both `openai` and `chatgpt`
+are reserved when defining external provider prefixes.
+
+```sh
+go run ./cmd/cx-fanout-proxy --config fanout.yaml --providers=openai,lithos
+```
+
+`--external-only` serves every configured external provider. Use either
+`--providers`, `--external-only`, or `--native-only` for a single invocation.
 
 ## Prompt cache rewarming
 
@@ -34,7 +50,7 @@ Set `max_pings: 0` to disable rewarming for a model.
 
 ```yaml
 providers:
-  - prefix: openai
+  - prefix: openai-api
     base_url: https://api.openai.com/v1
     api_key_env: OPENAI_API_KEY
     protocol: responses
@@ -115,14 +131,16 @@ run `codexx --fanout app-server daemon restart` and start a new session.
 
 ### Native OpenAI only
 
-`cx-fanout-proxy -native-only -config openai-fanout.yaml` accepts native
+`cx-fanout-proxy --native-only --config ~/.config/fanout.yaml` accepts native
 Codex requests on loopback and connects to `https://chatgpt.com/backend-api/codex`.
-Each request supplies its own ChatGPT authorization and account ID. The
-gateway uses no configured provider credentials and serves only native models.
-Use a separate direct connection for API-key or managed ChatGPT accounts.
+Each request supplies its own ChatGPT authorization and account ID. This mode
+uses the same YAML as fanout and needs neither the gateway key nor external
+provider credentials. Use a separate direct connection for API-key or managed
+ChatGPT accounts. To serve only native models with gateway authentication,
+use `--providers=openai`.
 
-`codexx` uses this mode for eligible OpenAI sessions when
-`~/.config/openai-fanout.yaml` exists. It sets the built-in provider's
+`codexx` uses `--native-only` for eligible OpenAI sessions when
+`~/.config/fanout.yaml` exists. It sets the built-in provider's
 `openai_base_url` to the local proxy and disables HTTP request compression.
 The OpenAI app-server still uses `openai.sock`.
 
@@ -134,19 +152,34 @@ with the prefix stripped. Each request goes to one upstream. HTTP can switch
 upstreams between requests. A WebSocket stays with the upstream selected on
 its first request.
 
-The proxy merges the native and external model catalogs on demand. For external
-models, `model_overrides` can set context windows or reasoning levels. Patterns
-match upstream model IDs, and the first match wins.
+The proxy merges model catalogs in the order defined by the YAML, with native
+models first. A failed external catalog lookup is omitted, while native and other
+working catalogs remain available. External lookups run concurrently with a
+shared two-second deadline. If every attempted catalog fails in an external-only
+selection, the gateway returns an error with the first failed provider's name.
+For external models, `model_overrides` can set context windows or reasoning
+levels. Patterns match upstream model IDs, and the first match wins.
 
-For native or Responses providers, a rule with `daybreak: true` selects Daybreak
-when the client omits an access program. The proxy prefers the upstream model's
-advertised Daybreak program and requests Blue when discovery has no program
-metadata. The upstream still enforces entitlement. A rule with `daybreak: false`
-leaves omitted programs alone and rejects explicit Daybreak requests. Explicit
-Standard requests pass through either rule. The native catalog preserves upstream
-access-program metadata for models with `daybreak: true` so the Codex TUI can
-display available programs. It omits this metadata for models with
-`daybreak: false`.
+Use `daybreak: true` to select an advertised Daybreak program when the client
+omits `access_programs`. The proxy prefers Blue over Red. Explicit Blue or Red
+selections require an exact advertisement by the selected model.
+`daybreak: false` disables both automatic and explicit Daybreak selections.
+Native and Responses routes also honor advertised explicit Daybreak selections
+when the matching rule omits `daybreak`.
+
+Use `daybreak: force` when the endpoint supports Daybreak but may omit it from
+its model catalog. This mode still prefers advertised Blue over Red and falls
+back to Blue when neither is advertised. It forwards an explicit Blue, Red, or
+Standard selection even without matching metadata. The proxy leaves the
+advertised capabilities as reported by the provider.
+
+On Chat Completions routes, `daybreak: true` or `daybreak: force` confirms
+that the endpoint accepts `access_programs.cyber`. With `true`, the proxy
+uses the provider's `/models` response to check each selection, including
+explicit Standard. The merged model catalog exposes advertised Cyber programs
+for these opted-in Chat Completions models. Without opt-in or when a requested
+Daybreak variant is unavailable, the adapter sends the request without the
+Daybreak selection. Native and Responses routes preserve explicit Standard.
 
 ```yaml
 native:
@@ -155,6 +188,14 @@ native:
       daybreak: true
     - pattern: "*"
       daybreak: false
+providers:
+  - prefix: vendor
+    base_url: https://provider.example/v1
+    api_key_env: PROVIDER_API_KEY
+    protocol: chat_completions
+    model_overrides:
+      - pattern: your-daybreak-model-id
+        daybreak: force
 ```
 
 ## Chat Completions limits
